@@ -22,7 +22,8 @@ let package = Package(
     .executable(name: "teaql-order-management", targets: ["OrderManagement"]),
   ],
   dependencies: [
-    .package(url: "https://github.com/apple/swift-crypto.git", from: "4.5.1"),
+    // The runtime and S3 workspaces pin swift-crypto 4.x and 5.x respectively.
+    .package(url: "https://github.com/apple/swift-crypto.git", "4.5.1"..<"6.0.0"),
     .package(url: "https://github.com/open-telemetry/opentelemetry-swift-core.git", from: "2.2.0"),
     .package(url: "https://github.com/open-telemetry/opentelemetry-swift.git", from: "2.2.0"),
   ],
