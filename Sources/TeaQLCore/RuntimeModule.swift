@@ -38,6 +38,10 @@ public struct RuntimeModule: Sendable {
 
 /// Application-owned runtime assembly. Installing metadata never changes a database schema.
 public struct TeaQLRuntime: Sendable {
+  public private(set) var objectReferenceCodec: (any ObjectReferenceCodec)?
+  public mutating func installObjectReferenceCodec(_ codec: any ObjectReferenceCodec) {
+    objectReferenceCodec = codec
+  }
   public let runtimeLogger: RuntimeLogger
   private var descriptorsByName: [String: EntityDescriptor] = [:]
   private var checkersByName: [String: any EntityChecker] = [:]

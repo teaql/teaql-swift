@@ -10,6 +10,8 @@ let package = Package(
   ],
   products: [
     .library(name: "TeaQLCore", targets: ["TeaQLCore"]),
+    .library(name: "TeaQLObjectReference", targets: ["TeaQLObjectReference"]),
+    .executable(name: "teaql-object-reference-peer", targets: ["ObjectReferencePeer"]),
     .library(name: "TeaQLSQL", targets: ["TeaQLSQL"]),
     .library(name: "TeaQLSQLite", targets: ["TeaQLSQLite"]),
     .library(name: "TeaQLFederal", targets: ["TeaQLFederal"]),
@@ -19,6 +21,7 @@ let package = Package(
     .executable(name: "teaql-order-management", targets: ["OrderManagement"]),
   ],
   dependencies: [
+    .package(url: "https://github.com/apple/swift-crypto.git", from: "4.5.1"),
     .package(url: "https://github.com/open-telemetry/opentelemetry-swift-core.git", from: "2.2.0"),
     .package(url: "https://github.com/open-telemetry/opentelemetry-swift.git", from: "2.2.0"),
   ],
@@ -28,6 +31,9 @@ let package = Package(
       providers: [.apt(["libsqlite3-dev"]), .brew(["sqlite3"])]
     ),
     .target(name: "TeaQLCore", resources: [.process("Resources")]),
+    .target(name: "TeaQLObjectReference", dependencies: ["TeaQLCore", .product(name: "Crypto", package: "swift-crypto")]),
+    .executableTarget(name: "ObjectReferencePeer", dependencies: ["TeaQLObjectReference", "TeaQLCore"], path: "Examples/ObjectReferencePeer"),
+    .testTarget(name: "TeaQLObjectReferenceTests", dependencies: ["TeaQLObjectReference", "TeaQLCore"]),
     .target(name: "TeaQLSQL", dependencies: ["TeaQLCore"]),
     .target(name: "TeaQLSQLite", dependencies: ["TeaQLCore", "TeaQLSQL", "CSQLite"]),
     .target(name: "TeaQLFederal", dependencies: ["TeaQLCore"]),
