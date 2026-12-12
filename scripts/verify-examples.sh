@@ -8,7 +8,7 @@ if [[ "$#" -gt 1 || ( "$mode" != "" && "$mode" != "--after-freight-quotes" && "$
 fi
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-expected=(Conformance ContextDerived ExpressionProfiles FacetTrace FixEAlignment NaturalMessages ObjectStorage OrderManagement QueryGrouping ScalarTypeProbe SchoolManagement SupplierOnboardingI18n TraceChain)
+expected=(Conformance ContextDerived ExpressionProfiles FacetTrace FixEAlignment NaturalMessages ObjectReferencePeer ObjectStorage OrderItemEdit OrderManagement QueryGrouping ScalarTypeProbe SchoolManagement SupplierOnboardingI18n TraceChain)
 mapfile -t actual < <(find "$repo/Examples" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
 if [[ "${actual[*]}" != "${expected[*]}" ]]; then
   echo "example inventory changed; update scripts/verify-examples.sh: ${actual[*]}" >&2
@@ -39,6 +39,7 @@ fi
 # deleting the normal build cache or any retained example database.
 scratch="${TEAQL_SWIFT_SCRATCH_PATH:-$repo/.build}"
 if [[ -z "$mode" ]]; then
+node "$repo/scripts/verify-order-item-edit.cjs" "$scratch"
 TEAQL_FREIGHT_QUOTE_EVIDENCE_DIR="$inventory_evidence/freight-quotes" TEAQL_SWIFT_SCRATCH_PATH="$scratch" bash "$repo/Examples/ScalarTypeProbe/verify-freight-quotes.sh"
 TEAQL_CONFORMANCE_EVIDENCE_DIR="$inventory_evidence/conformance" TEAQL_SWIFT_SCRATCH_PATH="$scratch" \
   bash "$repo/Examples/Conformance/verify.sh"
