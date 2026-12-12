@@ -11,6 +11,7 @@ without adding logging statements to every business method.
 
 [Try with your coding agent](#try-it-with-your-coding-agent) ·
 [Run the local example](#run-the-local-example) ·
+[Edit an order line with a protected reference](Examples/OrderItemEdit/README.md) ·
 [See automatic logs](#automatic-logs-without-handwritten-logging-code)
 
 ## Why this is an AI native library
