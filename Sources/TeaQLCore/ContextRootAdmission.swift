@@ -13,8 +13,10 @@ package struct ContextRootAdmission {
   }
 
   private func originalValue(_ field: String, in values: TeaQLRecord) -> TeaQLValue? {
-    guard let property = original.entity.property(named: field) else { return nil }
-    return values[field] ?? values[property.name] ?? values[property.column]
+    if let property = original.entity.property(named: field) {
+      return values[field] ?? values[property.name] ?? values[property.column]
+    }
+    return nil
   }
   private func absentCreateValue(_ value: TeaQLValue) -> Bool {
     // Generated new structs historically represent an unset reference as zero.
@@ -30,29 +32,33 @@ package struct ContextRootAdmission {
   func validate(_ mutation: Mutation, final: Bool = false) throws {
     for field in fields.keys.sorted() {
       let target = fields[field]!
-      guard let root = context.activeRoot, root.entity == target, let rootID = positiveID(root.id) else {
-        try reject(field, rule: "context_root_missing"); continue
+      if let root = context.activeRoot, root.entity == target, let rootID = positiveID(root.id) {
+        var seen = false
+        func inspect(_ value: TeaQLValue) throws {
+          if absentCreateValue(value) { return }
+          seen = true
+          if positiveID(value) != rootID { try reject(field, rule: "context_root_mismatch") }
+        }
+        if let value = originalValue(field, in: original.loadedValues) { try inspect(value) }
+        if let value = originalValue(field, in: mutation.loadedValues) { try inspect(value) }
+        if let value = original.values[field] { try inspect(value) }
+        switch mutation.values[field] {
+        case let value?:
+          if final && absentCreateValue(value) { try reject(field, rule: "context_root_missing") }
+          try inspect(value)
+        default:
+          if final && original.kind == .create {
+            try reject(field, rule: "context_root_missing")
+          }
+        }
+        if !seen && (original.kind != .create || final) { try reject(field, rule: "context_root_missing") }
+        continue
       }
-      var seen = false
-      func inspect(_ value: TeaQLValue) throws {
-        if absentCreateValue(value) { return }
-        seen = true
-        if positiveID(value) != rootID { try reject(field, rule: "context_root_mismatch") }
-      }
-      if let value = originalValue(field, in: original.loadedValues) { try inspect(value) }
-      if let value = originalValue(field, in: mutation.loadedValues) { try inspect(value) }
-      if let value = original.values[field] { try inspect(value) }
-      if let value = mutation.values[field] {
-        if final && absentCreateValue(value) { try reject(field, rule: "context_root_missing") }
-        try inspect(value)
-      } else if final && original.kind == .create {
-        try reject(field, rule: "context_root_missing")
-      }
-      if !seen && (original.kind != .create || final) { try reject(field, rule: "context_root_missing") }
+      try reject(field, rule: "context_root_missing"); continue
     }
   }
   func applyCreateDefaults(_ mutation: inout Mutation) throws {
-    guard original.kind == .create else { return }
+    if original.kind != .create { return }
     for field in fields.keys.sorted() where mutation.values[field].map(absentCreateValue) ?? true {
       let target = fields[field]!, root = try context.requireActiveRoot(target)
       mutation.values[field] = root.id

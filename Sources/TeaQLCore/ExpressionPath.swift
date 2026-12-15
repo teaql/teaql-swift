@@ -42,7 +42,13 @@ public struct ExpressionPath: Sendable, Equatable {
   public func diagnostic(fallback: String) -> NotLoadedDiagnostic {
     let failure = firstMissingLocation
     let breakPoint: String
-    if let last = failure.segments.last, case .property(let name) = last { breakPoint = name } else { breakPoint = fallback }
+    func missingProperty() -> String {
+      if let last = failure.segments.last, case .property(let name) = last {
+        return name
+      }
+      return fallback
+    }
+    breakPoint = missingProperty()
     let wire = Self.wireLocation(failure)
     return NotLoadedDiagnostic(code: "NOT_LOADED", location: wire,
       instancePath: failure.instancePath(profile: profile), breakPoint: breakPoint,

@@ -17,10 +17,11 @@ public struct MutationPolicyIdentity: Sendable, Hashable, Codable {
   }
 
   package func validated() throws -> Self {
-    guard !policyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else { throw MutationPolicyError.invalidPolicyIdentity }
+    if policyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      throw MutationPolicyError.invalidPolicyIdentity
+    }
     return self
   }
 }
@@ -79,12 +80,13 @@ public struct MutationPlan: Sendable, Codable, Equatable {
   }
 
   package func validated() throws -> Self {
-    guard !executionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !requestKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !rootEntityType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          !operations.isEmpty,
-          operations.allSatisfy({ !$0.entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
-    else { throw MutationPolicyError.invalidPlan }
+    if executionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      requestKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      rootEntityType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      operations.isEmpty ||
+      !(operations.allSatisfy({ !$0.entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })) {
+      throw MutationPolicyError.invalidPlan
+    }
     return self
   }
 }
@@ -220,7 +222,7 @@ public enum MutationPolicyError: Error, Sendable, Equatable, CustomStringConvert
 
 private struct ConsoleMutationGovernanceSink: MutationGovernanceSink {
   func onWarning(context: UserContext, warning: MutationGovernanceWarning) throws {
-    guard warning.firstOccurrence else { return }
+    if !warning.firstOccurrence { return }
     print(
       "TeaQL mutation policy warning code=\(warning.warningCode) "
         + "requestKey=\(warning.snapshot.requestKey) source=\(warning.snapshot.source.rawValue) "
@@ -266,7 +268,7 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
 
   package func beginGraph(auditReason: String, rootEntity: String? = nil) throws {
     stateLock.lock(); defer { stateLock.unlock() }
-    guard !graphActive else { throw MutationPolicyError.graphAlreadyActive }
+    if graphActive { throw MutationPolicyError.graphAlreadyActive }
     graphActive = true
     graphReviewed = false
     preflight = []
@@ -299,12 +301,14 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
   package func recordPreflight(_ mutation: Mutation, ledgerKey: EntityKey?,
     references: [String: MutationPolicyReference]? = nil) throws {
     stateLock.lock(); defer { stateLock.unlock() }
-    guard graphActive else { return }
-    guard !graphReviewed else { throw MutationPolicyError.preflightAfterReview }
+    if !graphActive { return }
+    if graphReviewed { throw MutationPolicyError.preflightAfterReview }
     let operation = operation(from: mutation, references: references,
       graphIdentity: ledgerKey.flatMap { key in
-        guard case .int(let id) = key.id, id < 0 else { return nil }
-        return MutationPolicyReference(entity: key.entity, id: key.id)
+        if case .int(let id) = key.id, id < 0 {
+          return MutationPolicyReference(entity: key.entity, id: key.id)
+        }
+        return nil
       })
     rootEntity = rootEntity ?? operation.entity
     auditReason = auditReason ?? mutation.auditReason
@@ -316,7 +320,7 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
   ) throws -> MutationGovernanceSnapshot {
     stateLock.lock(); defer { stateLock.unlock() }
     let operation = operation(from: mutation)
-    guard graphActive else {
+    if !graphActive {
       return try review(context: context, plan: makePlan(
         root: operation.entity, auditReason: mutation.auditReason, operations: [operation]))
     }
@@ -339,19 +343,26 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
       graphReviewed = true
     }
     let key = matchKey(mutation: mutation, ledgerKey: ledgerKey)
-    guard let count = remaining[key], count > 0
-    else { throw MutationPolicyError.operationOutsideReviewedPlan }
-    if count == 1 { remaining.removeValue(forKey: key) }
-    else { remaining[key] = count - 1 }
-    return graphSnapshot!
+    if let count = remaining[key], count > 0 {
+      func consumeKey() {
+        if count == 1 {
+          remaining.removeValue(forKey: key)
+          return
+        }
+        remaining[key] = count - 1
+      }
+      consumeKey()
+      return graphSnapshot!
+    }
+    throw MutationPolicyError.operationOutsideReviewedPlan
   }
 
   /// The generated preparation callback has captured every operation. Review
   /// now, while its Context still has no provider/transaction capability.
   package func reviewPreparedGraph(context: UserContext) throws {
     stateLock.lock(); defer { stateLock.unlock() }
-    guard graphActive, !graphReviewed else { throw MutationPolicyError.preflightAfterReview }
-    guard !preflight.isEmpty else { return }
+    if !graphActive || graphReviewed { throw MutationPolicyError.preflightAfterReview }
+    if preflight.isEmpty { return }
     let snapshot = try review(context: context, plan: makePlan(
       root: rootEntity!, auditReason: auditReason, operations: preflight.map(\.0)))
     graphSnapshot = snapshot
@@ -374,7 +385,8 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
     let identity: MutationPolicyIdentity?
     let approvalStatus: MutationPolicyApprovalStatus
     let warningCodes: [String]
-    if let policy {
+    switch policy {
+    case let policy?:
       let validatedIdentity = try policy.identity.validated()
       let decision = try policy.review(context: context, plan: plan)
       if decision.verdict == .deny {
@@ -388,7 +400,7 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
       approvalStatus = valid(approval: approval, identity: validatedIdentity) ? .approved : .missing
       warningCodes = approvalStatus == .approved
         ? [] : [MutationPolicyWarningCode.missingApproval]
-    } else {
+    default:
       source = .generatedDefault
       identity = nil
       approvalStatus = .notApplicable
@@ -450,13 +462,14 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
   private func valid(
     approval: MutationPolicyApproval?, identity: MutationPolicyIdentity
   ) -> Bool {
-    guard let approval,
-          approval.policy == identity,
-          nonBlank(approval.approvedBy) != nil,
-          approval.approvedAt.timeIntervalSince1970.isFinite,
-          approval.approvedAt.timeIntervalSince1970 != 0
-    else { return false }
-    return true
+    if let approval,
+      approval.policy == identity,
+      nonBlank(approval.approvedBy) != nil,
+      approval.approvedAt.timeIntervalSince1970.isFinite,
+      approval.approvedAt.timeIntervalSince1970 != 0 {
+      return true
+    }
+    return false
   }
 
   private func emitWarning(
@@ -474,9 +487,11 @@ package final class MutationPolicyCoordinator: @unchecked Sendable {
   }
 
   private func nonBlank(_ value: String?) -> String? {
-    guard let value else { return nil }
-    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
+    if let value {
+      let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    return nil
   }
 }
 

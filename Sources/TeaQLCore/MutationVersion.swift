@@ -13,28 +13,28 @@ public struct MutationVersionError: Error, Sendable, Equatable, CustomStringConv
 public enum MutationVersion {
   public static func next(for operation: MutationKind, original: Int64? = nil) throws -> Int64 {
     if operation == .create { return 1 }
-    guard let version = original else {
-      throw MutationVersionError(code: .invalidState, operation: operation, originalVersion: original)
-    }
-    if operation == .recover {
-      guard version < 0 else {
+    if let version = original {
+      if operation == .recover {
+        if !(version < 0) {
+          throw MutationVersionError(code: .invalidState, operation: operation, originalVersion: version)
+        }
+        if !(version >= Int64.min + 2) {
+          throw MutationVersionError(code: .exhausted, operation: operation, originalVersion: version)
+        }
+        return -version + 1
+      }
+      if !(version > 0) {
         throw MutationVersionError(code: .invalidState, operation: operation, originalVersion: version)
       }
-      guard version >= Int64.min + 2 else {
+      // Do not evaluate -(version + 1): deleting Int64.max is legal and must
+      // produce Int64.min without overflowing the intermediate expression.
+      if operation == .delete { return -version - 1 }
+      if !(version < Int64.max) {
         throw MutationVersionError(code: .exhausted, operation: operation, originalVersion: version)
       }
-      return -version + 1
+      return version + 1
     }
-    guard version > 0 else {
-      throw MutationVersionError(code: .invalidState, operation: operation, originalVersion: version)
-    }
-    // Do not evaluate -(version + 1): deleting Int64.max is legal and must
-    // produce Int64.min without overflowing the intermediate expression.
-    if operation == .delete { return -version - 1 }
-    guard version < Int64.max else {
-      throw MutationVersionError(code: .exhausted, operation: operation, originalVersion: version)
-    }
-    return version + 1
+    throw MutationVersionError(code: .invalidState, operation: operation, originalVersion: original)
   }
 
   public static func validate(_ mutation: Mutation) throws {

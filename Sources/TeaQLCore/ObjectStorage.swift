@@ -13,8 +13,11 @@ public struct StorageError: Error, Sendable, CustomStringConvertible {
 public struct ObjectKey: Sendable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
   public let value: String
   public init(_ value: String) throws {
-    guard !value.isEmpty, value.utf8.count <= 1024,
-      !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw StorageError(.invalidInput) }
+    if value.isEmpty ||
+      !(value.utf8.count <= 1024) ||
+      !(!value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })) {
+      throw StorageError(.invalidInput)
+    }
     self.value = value
   }
   public var description: String { "ObjectKey[masked]" }
@@ -28,14 +31,20 @@ public struct ObjectPutOptions: Sendable, CustomStringConvertible, CustomDebugSt
   public let contentType: String
   public let metadata: [String: String]
   static func header(_ value: String) throws {
-    guard !value.isEmpty, value.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value <= 126 }) else { throw StorageError(.invalidInput) }
+    if value.isEmpty || !(value.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value <= 126 })) {
+      throw StorageError(.invalidInput)
+    }
   }
   public init(size: Int64, mode: ObjectWriteMode, contentType: String = "application/octet-stream", metadata: [String: String] = [:]) throws {
-    guard size >= 0 else { throw StorageError(.invalidInput) }
-    guard size <= Self.maximumSize else { throw StorageError(.tooLarge) }
+    if !(size >= 0) { throw StorageError(.invalidInput) }
+    if !(size <= Self.maximumSize) { throw StorageError(.tooLarge) }
     try Self.header(contentType)
     for (key, value) in metadata {
-      guard !key.isEmpty, key.first != "-", key.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }) else { throw StorageError(.invalidInput) }
+      if key.isEmpty ||
+        key.first == "-" ||
+        !(key.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 })) {
+        throw StorageError(.invalidInput)
+      }
       try Self.header(value)
     }
     self.size = size; self.mode = mode; self.contentType = contentType; self.metadata = metadata
@@ -51,7 +60,7 @@ public struct ObjectMetadata: Sendable, CustomStringConvertible, CustomDebugStri
   public let lastModified: Date?
   public let customMetadata: [String: String]
   public init(key: ObjectKey, size: Int64, contentType: String? = nil, etag: String? = nil, lastModified: Date? = nil, customMetadata: [String: String] = [:]) throws {
-    guard size >= 0 else { throw StorageError(.unavailable) }
+    if !(size >= 0) { throw StorageError(.unavailable) }
     self.key = key; self.size = size; self.contentType = contentType; self.etag = etag; self.lastModified = lastModified; self.customMetadata = customMetadata
   }
   public var description: String { "ObjectMetadata[size=\(size), details=masked]" }
@@ -61,10 +70,16 @@ public struct ObjectReadUrlOptions: Sendable, CustomStringConvertible, CustomDeb
   public let seconds: Int
   public let contentDisposition: String?
   public init(seconds: Int = 300, disposition: String? = nil, filename: String? = nil) throws {
-    guard seconds > 0, seconds <= 604800, disposition == nil || disposition == "inline" || disposition == "attachment" else { throw StorageError(.invalidInput) }
+    if !(seconds > 0) ||
+      !(seconds <= 604800) ||
+      !(disposition == nil || disposition == "inline" || disposition == "attachment") {
+      throw StorageError(.invalidInput)
+    }
     if let filename {
       try ObjectPutOptions.header(filename)
-      guard disposition != nil, !filename.contains(where: { "/\\\"".contains($0) }) else { throw StorageError(.invalidInput) }
+      if disposition == nil || !(!filename.contains(where: { "/\\\"".contains($0) })) {
+        throw StorageError(.invalidInput)
+      }
     }
     self.seconds = seconds
     self.contentDisposition = disposition.map { $0 + (filename.map { "; filename=\"\($0)\"" } ?? "") }
@@ -90,7 +105,7 @@ public actor ObjectDataReader: ObjectByteReader {
   private var closed = false
   public init(_ data: Data) { self.data = data }
   public func read(upToCount count: Int) throws -> Data {
-    guard !closed, count >= 0 else { throw StorageError(.io) }
+    if closed || !(count >= 0) { throw StorageError(.io) }
     let amount = min(count, data.count - offset)
     defer { offset += amount }
     return data.subdata(in: offset..<(offset + amount))
@@ -131,9 +146,13 @@ public extension UserContext {
     var copy = self; copy.objectStorageObserver = observer; return copy
   }
   func objectStorage(_ comment: String) throws -> ObjectStorage {
-    guard !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StorageError(.invalidInput) }
-    guard let provider = objectStorageProvider else { throw StorageError(.notConfigured) }
-    return ObjectStorage(invocation: StorageInvocation(context: self, comment: comment), provider: provider)
+    if comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      throw StorageError(.invalidInput)
+    }
+    if let provider = objectStorageProvider {
+      return ObjectStorage(invocation: StorageInvocation(context: self, comment: comment), provider: provider)
+    }
+    throw StorageError(.notConfigured)
   }
 }
 private func safeStorageError(_ error: Error) -> StorageError {
@@ -148,8 +167,11 @@ private struct StorageObservation: Sendable {
     let duration = started.duration(to: .now).components
     let elapsed = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
     let event = ObjectStorageEvent(operation: operation, comment: safe(invocation.comment), contextID: invocation.context.objectStorageContextID, outcome: outcome, elapsed: elapsed)
-    if let observer = invocation.context.objectStorageObserver { observer(event) }
-    else { print("ObjectStorage operation=\(event.operation) comment=\(event.comment) context=\(event.contextID) outcome=\(event.outcome) elapsed=\(event.elapsed)") }
+    if let observer = invocation.context.objectStorageObserver {
+      observer(event)
+      return
+    }
+    print("ObjectStorage operation=\(event.operation) comment=\(event.comment) context=\(event.contextID) outcome=\(event.outcome) elapsed=\(event.elapsed)")
   }
 }
 public struct ObjectStorage: Sendable {
@@ -189,16 +211,16 @@ public struct ObjectStorage: Sendable {
     catch { let error = safeStorageError(error); observation.finish(error.code.rawValue); throw error }
   }
   public func getBytes(_ key: ObjectKey, maximumBytes: Int) async throws -> Data {
-    guard maximumBytes >= 0 else { throw StorageError(.invalidInput) }
+    if !(maximumBytes >= 0) { throw StorageError(.invalidInput) }
     let response = try await get(key)
     do {
-      guard response.metadata.size <= Int64(maximumBytes) else { throw StorageError(.tooLarge) }
+      if !(response.metadata.size <= Int64(maximumBytes)) { throw StorageError(.tooLarge) }
       var result = Data()
       while true {
         let remaining = maximumBytes - result.count
         let block = try await response.reader.read(upToCount: remaining >= 65536 ? 65536 : remaining + 1)
         if block.isEmpty { break }
-        guard block.count <= maximumBytes - result.count else { throw StorageError(.tooLarge) }
+        if !(block.count <= maximumBytes - result.count) { throw StorageError(.tooLarge) }
         result.append(block)
       }
       try await response.close(); return result
@@ -220,14 +242,19 @@ private actor ObservedStorageReader: ObjectByteReader {
   init(inner: any ObjectByteReader, remaining: Int64, observation: StorageObservation) { self.inner = inner; self.remaining = remaining; self.observation = observation }
   func finish(_ outcome: String) { if !ended { ended = true; observation.finish(outcome) } }
   func read(upToCount count: Int) async throws -> Data {
-    guard !closed, !reading, count >= 0 else { throw StorageError(.io) }
+    if closed || reading || !(count >= 0) { throw StorageError(.io) }
     if count == 0 { return Data() }
     reading = true; defer { reading = false }
     do {
       let reader = inner
       let work: @Sendable () async throws -> Data = { try await reader.read(upToCount: count) }
       let bytes = try await observation.invocation.context.runtimeTelemetry.withOperation(RuntimeOperation(family: "object_storage", name: "get.read"), work)
-      guard !closed, bytes.count <= count, Int64(bytes.count) <= remaining, !bytes.isEmpty || remaining == 0 else { throw StorageError(.io) }
+      if closed ||
+        !(bytes.count <= count) ||
+        !(Int64(bytes.count) <= remaining) ||
+        !(!bytes.isEmpty || remaining == 0) {
+        throw StorageError(.io)
+      }
       remaining -= Int64(bytes.count); if bytes.isEmpty { finish("success") }; return bytes
     } catch is CancellationError { finish("cancelled"); closed = true; try? await inner.close(); throw CancellationError() }
     catch { finish("Io"); closed = true; try? await inner.close(); throw StorageError(.io) }

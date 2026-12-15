@@ -84,17 +84,31 @@ public final class EntityRoot: @unchecked Sendable {
     lock.withLock { discardRestoredFieldsLocked(key, snapshot: snapshot, descriptor: descriptor) }
   }
   private func discardRestoredFieldsLocked(_ key: EntityKey, snapshot: LoadedEntitySnapshot, descriptor: EntityDescriptor) {
-      guard snapshot.key == key, snapshot.version != 0, originalVersions[key] == snapshot.version,
-        !newKeys.contains(key), !deletedKeys.contains(key), let pending = changes[key] else { return }
-      for (field, value) in pending {
-        guard let property = descriptor.property(named: field), field == (property.modelName ?? property.name),
-          !property.isID, !property.isVersion else { continue }
-        let aliases = [property.name, property.modelName ?? property.name, property.column]
-        let known = aliases.compactMap { snapshot.record[$0] }
-        guard !known.isEmpty, known.allSatisfy({ LoadedScalarRestoration.same(value, $0, property: property) }) else { continue }
-        changes[key]?.removeValue(forKey: field)
+      if snapshot.key == key,
+        snapshot.version != 0,
+        originalVersions[key] == snapshot.version,
+        !newKeys.contains(key),
+        !deletedKeys.contains(key),
+        let pending = changes[key] {
+        for (field, value) in pending {
+          if let property = descriptor.property(named: field),
+            field == (property.modelName ?? property.name),
+            !property.isID,
+            !property.isVersion {
+            let aliases = [property.name, property.modelName ?? property.name, property.column]
+            let known = aliases.compactMap { snapshot.record[$0] }
+            if known.isEmpty || !(known.allSatisfy({ LoadedScalarRestoration.same(value, $0, property: property) })) {
+              continue
+            }
+            changes[key]?.removeValue(forKey: field)
+            continue
+          }
+          continue
+        }
+        if changes[key]?.isEmpty == true { changes.removeValue(forKey: key) }
+        return
       }
-      if changes[key]?.isEmpty == true { changes.removeValue(forKey: key) }
+      return
   }
 
   package struct MutationSnapshot: Sendable {
@@ -121,7 +135,7 @@ public final class EntityRoot: @unchecked Sendable {
     expected: MutationSnapshot, restoring snapshot: LoadedEntitySnapshot? = nil,
     descriptor: EntityDescriptor? = nil) throws -> MutationSnapshot {
     try lock.withLock {
-      guard expected.matches(mutationSnapshotLocked(key)) else {
+      if !(expected.matches(mutationSnapshotLocked(key))) {
         throw MutationPolicyError.operationOutsideReviewedPlan
       }
       for (field, value) in values { changes[key, default: [:]][field] = value }
@@ -141,10 +155,10 @@ public final class EntityRoot: @unchecked Sendable {
   package func completeCommit(_ originalKey: EntityKey, to persistedKey: EntityKey,
     expected: MutationSnapshot, version: Int64) throws {
     try lock.withLock {
-      guard expected.matches(mutationSnapshotLocked(originalKey)),
-        originalKey == persistedKey || (!hasPendingLocked(persistedKey)
-          && originalVersions[persistedKey] == nil && traceChains[persistedKey] == nil
-          && localAuditReasons[persistedKey] == nil) else {
+      if !(expected.matches(mutationSnapshotLocked(originalKey))) ||
+        !(originalKey == persistedKey || (!hasPendingLocked(persistedKey)
+                && originalVersions[persistedKey] == nil && traceChains[persistedKey] == nil
+                && localAuditReasons[persistedKey] == nil)) {
         throw EntityCommitStateConflict(originalKey: originalKey, persistedKey: persistedKey,
           committedVersion: version)
       }
@@ -193,16 +207,16 @@ public final class EntityRoot: @unchecked Sendable {
 
   private func fullSnapshot(key: EntityKey? = nil) -> State {
     lock.lock(); defer { lock.unlock() }
-    guard let key else {
-      return State(changes: changes, versions: originalVersions, newKeys: newKeys,
-        deletedKeys: deletedKeys, traces: traceChains, reasons: localAuditReasons)
+    if let key {
+      return State(changes: changes[key].map { [key: $0] } ?? [:],
+        versions: originalVersions[key].map { [key: $0] } ?? [:],
+        newKeys: newKeys.contains(key) ? [key] : [],
+        deletedKeys: deletedKeys.contains(key) ? [key] : [],
+        traces: traceChains[key].map { [key: $0] } ?? [:],
+        reasons: localAuditReasons[key].map { [key: $0] } ?? [:])
     }
-    return State(changes: changes[key].map { [key: $0] } ?? [:],
-      versions: originalVersions[key].map { [key: $0] } ?? [:],
-      newKeys: newKeys.contains(key) ? [key] : [],
-      deletedKeys: deletedKeys.contains(key) ? [key] : [],
-      traces: traceChains[key].map { [key: $0] } ?? [:],
-      reasons: localAuditReasons[key].map { [key: $0] } ?? [:])
+    return State(changes: changes, versions: originalVersions, newKeys: newKeys,
+      deletedKeys: deletedKeys, traces: traceChains, reasons: localAuditReasons)
   }
 
   public func rekey(_ oldKey: EntityKey, to newKey: EntityKey) throws {
@@ -211,7 +225,7 @@ public final class EntityRoot: @unchecked Sendable {
   }
 
   private func rekeyLocked(_ oldKey: EntityKey, to newKey: EntityKey) throws {
-    guard oldKey != newKey else { return }
+    if oldKey == newKey { return }
     try validateVersion(newKey, incoming: originalVersions[oldKey])
     if let values = changes.removeValue(forKey: oldKey) { for (field, value) in values { changes[newKey, default: [:]][field] = value } }
     if let version = originalVersions.removeValue(forKey: oldKey) { originalVersions[newKey] = version }
@@ -220,7 +234,7 @@ public final class EntityRoot: @unchecked Sendable {
     if let chain = traceChains.removeValue(forKey: oldKey) { traceChains[newKey] = chain }
     for (key, chain) in traceChains {
       traceChains[key] = chain.map { node in
-        guard node.name == oldKey.entity, node.entityID == oldKey.id else { return node }
+        if node.name != oldKey.entity || node.entityID != oldKey.id { return node }
         return TraceNode(entity: node.entity, comment: node.comment, purpose: node.purpose,
           level: node.level, kind: node.kind, name: node.name, entityID: newKey.id)
       }
@@ -260,7 +274,7 @@ public final class EntityRoot: @unchecked Sendable {
 
   public func acceptCommittedVersion(_ key: EntityKey, version: Int64) throws {
     try lock.withLock {
-      guard !hasPendingLocked(key) else {
+      if hasPendingLocked(key) {
         throw TeaQLError.execution("ENTITY_PENDING_CHANGES: clear committed changes before accepting a version")
       }
       originalVersions[key] = version

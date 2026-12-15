@@ -10,7 +10,7 @@ struct OTLPAcknowledgement: Sendable, Equatable {
   enum Invalid: Error { case response }
 
   static func decode(_ body: Data, signal: String, submitted: Int) throws -> Self {
-    guard body.count <= maximumBytes, submitted >= 0 else { throw Invalid.response }
+    if !(body.count <= maximumBytes) || !(submitted >= 0) { throw Invalid.response }
     try validate(body, partial: false)
     var options = BinaryDecodingOptions(); options.messageDepthLimit = 16
     let rejected: Int64, warning: Bool
@@ -26,7 +26,7 @@ struct OTLPAcknowledgement: Sendable, Equatable {
       rejected = response.partialSuccess.rejectedDataPoints; warning = !response.partialSuccess.errorMessage.isEmpty
     default: throw Invalid.response
     }
-    guard rejected >= 0, rejected <= Int64(submitted) else { throw Invalid.response }
+    if !(rejected >= 0) || !(rejected <= Int64(submitted)) { throw Invalid.response }
     return Self(rejected: rejected, warning: warning)
   }
 
@@ -37,7 +37,7 @@ struct OTLPAcknowledgement: Sendable, Equatable {
     func varint() throws -> UInt64 {
       var value: UInt64 = 0
       for index in 0..<10 {
-        guard offset < body.count else { throw Invalid.response }
+        if !(offset < body.count) { throw Invalid.response }
         let byte = body[offset]; offset += 1
         if index == 9 && byte > 1 { throw Invalid.response }
         value |= UInt64(byte & 0x7f) << (index * 7)
@@ -47,21 +47,21 @@ struct OTLPAcknowledgement: Sendable, Equatable {
     }
     while offset < body.count {
       let tag = try varint(), field = tag >> 3, wire = tag & 7
-      guard field > 0, field <= 0x1fffffff else { throw Invalid.response }
+      if !(field > 0) || !(field <= 0x1fffffff) { throw Invalid.response }
       if field == 1 && wire != (partial ? 0 : 2) { throw Invalid.response }
       if partial && field == 2 && wire != 2 { throw Invalid.response }
       switch wire {
       case 0: _ = try varint()
       case 1:
-        guard body.count - offset >= 8 else { throw Invalid.response }; offset += 8
+        if !(body.count - offset >= 8) { throw Invalid.response }; offset += 8
       case 2:
         let size = try varint()
-        guard size <= UInt64(body.count - offset) else { throw Invalid.response }
+        if !(size <= UInt64(body.count - offset)) { throw Invalid.response }
         let end = offset + Int(size)
         if !partial && field == 1 { try validate(body.subdata(in: offset..<end), partial: true) }
         offset = end
       case 5:
-        guard body.count - offset >= 4 else { throw Invalid.response }; offset += 4
+        if !(body.count - offset >= 4) { throw Invalid.response }; offset += 4
       default: throw Invalid.response
       }
     }

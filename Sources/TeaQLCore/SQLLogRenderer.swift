@@ -6,7 +6,7 @@ public enum SQLLogRenderer {
 
   public static func render(_ sql: String, parameters: [TeaQLValue], masked: [Bool] = [],
                             trustedStructure: Bool = true) throws -> String {
-    guard masked.isEmpty || masked.count == parameters.count else { throw RenderError.parameterCount }
+    if !(masked.isEmpty || masked.count == parameters.count) { throw RenderError.parameterCount }
     let chars = Array(sql)
     var i = 0, binding = 0
     var result = ""
@@ -14,7 +14,7 @@ public enum SQLLogRenderer {
       let c = chars[i]
       let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
       if c == "'" || c == "\"" || c == "`" || c == "[" {
-        guard trustedStructure else { throw RenderError.unsupportedSQL }
+        if !trustedStructure { throw RenderError.unsupportedSQL }
         let close: Character = c == "[" ? "]" : c
         result.append(c); i += 1
         var closed = false
@@ -23,15 +23,21 @@ public enum SQLLogRenderer {
           if current == close {
             if close != "]", i < chars.count, chars[i] == close {
               result.append(chars[i]); i += 1
-            } else { closed = true; break }
+              continue
+            }
+            closed = true; break
           }
         }
-        guard closed else { throw RenderError.unsupportedSQL }
-      } else if c == "-", next == "-" {
-        guard trustedStructure else { throw RenderError.unsupportedSQL }
+        if !closed { throw RenderError.unsupportedSQL }
+        continue
+      }
+      if c == "-", next == "-" {
+        if !trustedStructure { throw RenderError.unsupportedSQL }
         while i < chars.count, chars[i] != "\n", chars[i] != "\r" { result.append(chars[i]); i += 1 }
-      } else if c == "/", next == "*" {
-        guard trustedStructure else { throw RenderError.unsupportedSQL }
+        continue
+      }
+      if c == "/", next == "*" {
+        if !trustedStructure { throw RenderError.unsupportedSQL }
         result += "/*"; i += 2
         var closed = false
         while i < chars.count {
@@ -40,19 +46,22 @@ public enum SQLLogRenderer {
           }
           result.append(chars[i]); i += 1
         }
-        guard closed else { throw RenderError.unsupportedSQL }
-      } else if c == "?" {
-        guard next?.isNumber != true, binding < parameters.count else { throw RenderError.parameterCount }
+        if !closed { throw RenderError.unsupportedSQL }
+        continue
+      }
+      if c == "?" {
+        if next?.isNumber == true || !(binding < parameters.count) { throw RenderError.parameterCount }
         result += try literal(parameters[binding])
         if !masked.isEmpty, masked[binding] { result += " /* masked */" }
         binding += 1; i += 1
-      } else {
-        guard c != ":", c != "$", c != "@", c != "\0",
-          trustedStructure || !c.isNumber else { throw RenderError.unsupportedSQL }
-        result.append(c); i += 1
+        continue
       }
+      if c == ":" || c == "$" || c == "@" || c == "\0" || !(trustedStructure || !c.isNumber) {
+        throw RenderError.unsupportedSQL
+      }
+      result.append(c); i += 1
     }
-    guard binding == parameters.count else { throw RenderError.parameterCount }
+    if binding != parameters.count { throw RenderError.parameterCount }
     return result
   }
 
@@ -63,21 +72,23 @@ public enum SQLLogRenderer {
     case .int(let v), .timestamp(let v): return String(v)
     case .uint(let v): return String(v)
     case .double(let v):
-      guard v.isFinite else { throw RenderError.invalidValue }; return String(v)
+      if !v.isFinite { throw RenderError.invalidValue }; return String(v)
     case .decimal(let v):
-      guard !v.isNaN else { throw RenderError.invalidValue }; return NSDecimalNumber(decimal: v).stringValue
+      if v.isNaN { throw RenderError.invalidValue }; return NSDecimalNumber(decimal: v).stringValue
     case .string(let v), .calendarDate(let v), .localDateTime(let v): return try quote(v)
     case .date(let v): return try quote(ISO8601DateFormatter().string(from: v))
     case .data(let v): return "X'" + v.map { String(format: "%02x", $0) }.joined() + "'"
     case .array, .object:
       let data = try JSONEncoder().encode(value)
-      guard let text = String(data: data, encoding: .utf8) else { throw RenderError.invalidValue }
-      return try quote(text)
+      if let text = String(data: data, encoding: .utf8) {
+        return try quote(text)
+      }
+      throw RenderError.invalidValue
     }
   }
 
   private static func quote(_ text: String) throws -> String {
-    guard !text.contains("\0") else { throw RenderError.invalidValue }
+    if text.contains("\0") { throw RenderError.invalidValue }
     return "'" + text.replacingOccurrences(of: "'", with: "''") + "'"
   }
 }

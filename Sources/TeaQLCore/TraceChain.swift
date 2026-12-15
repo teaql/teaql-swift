@@ -14,7 +14,7 @@ public enum TraceChain {
         && (node.entityID == nil || (node.entityID?.int64Value ?? 0) <= 0)
     }
     return lineage.enumerated().map { index, node in
-      guard index == leaf else { return node }
+      if index != leaf { return node }
       return TraceNode(entity: node.entity, comment: node.comment, purpose: node.purpose,
         level: node.level, kind: node.kind, name: node.name, entityID: key.id)
     }
@@ -49,15 +49,16 @@ public enum TraceChain {
       !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     let nodes: [TraceNode]
-    if has("operation") && has("provider") && has("sql") {
-      nodes = source.filter { !isIntent($0) }
-    } else {
+    func traceNodes() -> [TraceNode] {
+      if has("operation") && has("provider") && has("sql") {
+        return source.filter { !isIntent($0) }
+      }
       let root = source.first { nonblank($0.name) }?.name ?? "unknown"
       let query = operation == "select"
       let entity = query ? root
         : source.last { $0.kind.lowercased() == "entity" && nonblank($0.name) }?.name ?? root
       let provider = nonblank(backend) ? backend : "unknown"
-      nodes = [
+      return [
         TraceNode(entity: root, comment: query ? "query" : "mutation", purpose: "",
           kind: "operation", name: root),
         TraceNode(entity: entity, comment: "", purpose: "", kind: query ? "request" : "entity", name: entity),
@@ -66,6 +67,7 @@ public enum TraceChain {
         TraceNode(entity: root, comment: "", purpose: "", kind: "sql", name: operation),
       ]
     }
+    nodes = traceNodes()
     return nodes.enumerated().map { index, node in
       TraceNode(entity: node.entity, comment: node.comment, purpose: node.purpose,
         level: index, kind: node.kind, name: node.name, entityID: node.entityID)

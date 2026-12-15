@@ -37,11 +37,13 @@ enum CheckerPrivacy {
   }
   private static func property(_ entity: EntityDescriptor?, _ name: String,
                                runtime: TeaQLRuntime?) -> PropertyDescriptor? {
-    guard let entity else { return nil }
-    let canonical = runtime?.wireMetadata(named: entity.name)?.fields.values.first {
-      $0.wireName == name || $0.aliases.contains(name)
-    }?.canonicalName
-    return entity.properties.first { spellings($0).contains(canonical ?? name) }
+    if let entity {
+      let canonical = runtime?.wireMetadata(named: entity.name)?.fields.values.first {
+        $0.wireName == name || $0.aliases.contains(name)
+      }?.canonicalName
+      return entity.properties.first { spellings($0).contains(canonical ?? name) }
+    }
+    return nil
   }
   private static func fieldPolicy(_ entity: EntityDescriptor?, _ name: String,
                                   runtime: TeaQLRuntime?) -> Policy {
@@ -64,14 +66,14 @@ enum CheckerPrivacy {
       result.credential = result.credential || policy.credential
       if prop?.isRelation == true {
         result.target = policy.target // A real relation precedes a declaring-leaf shortcut.
-      } else {
-        if prop == nil, index == 0, names.count > 1, let leaf = names.last {
-          let leafPolicy = fieldPolicy(current, leaf, runtime: runtime)
-          result.masked = result.masked || leafPolicy.masked
-          result.credential = result.credential || leafPolicy.credential
-        }
-        result.target = nil // Scalar JSON is not the parent's model namespace.
+        continue
       }
+      if prop == nil, index == 0, names.count > 1, let leaf = names.last {
+        let leafPolicy = fieldPolicy(current, leaf, runtime: runtime)
+        result.masked = result.masked || leafPolicy.masked
+        result.credential = result.credential || leafPolicy.credential
+      }
+      result.target = nil // Scalar JSON is not the parent's model namespace.
     }
     return result
   }
@@ -101,7 +103,7 @@ enum CheckerPrivacy {
     }
   }
   private static func changed(_ raw: TeaQLValue, _ safe: TeaQLValue) -> [String] {
-    guard raw != safe else { return [] }
+    if raw == safe { return [] }
     switch (raw, safe) {
     case (.object(let fields), .object(let result)):
       return fields.flatMap { changed($0.value, result[$0.key] ?? .null) }
@@ -120,54 +122,72 @@ enum CheckerPrivacy {
     return result
   }
   static func scrub(_ text: String?, secrets: [String]) -> String? {
-    guard let text, !secrets.isEmpty else { return text }
-    var variants = Set(secrets.filter { !$0.isEmpty })
-    for secret in Array(variants) {
-      for format: JSONEncoder.OutputFormatting in [[], .withoutEscapingSlashes] {
-        let encoder = JSONEncoder(); encoder.outputFormatting = format
-        if let bytes = try? encoder.encode(secret), let encoded = String(data: bytes, encoding: .utf8) {
-          variants.insert(String(encoded.dropFirst().dropLast()))
+    if let text, !secrets.isEmpty {
+      var variants = Set(secrets.filter { !$0.isEmpty })
+      for secret in Array(variants) {
+        for format: JSONEncoder.OutputFormatting in [[], .withoutEscapingSlashes] {
+          let encoder = JSONEncoder(); encoder.outputFormatting = format
+          if let bytes = try? encoder.encode(secret), let encoded = String(data: bytes, encoding: .utf8) {
+            variants.insert(String(encoded.dropFirst().dropLast()))
+          }
         }
       }
+      if variants.isEmpty { return text }
+      let pattern = variants.sorted { $0.unicodeScalars.count > $1.unicodeScalars.count }
+        .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+      if let expression = try? NSRegularExpression(pattern: pattern) {
+        return expression.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+          withTemplate: redacted)
+      }
+      return redacted
     }
-    guard !variants.isEmpty else { return text }
-    let pattern = variants.sorted { $0.unicodeScalars.count > $1.unicodeScalars.count }
-      .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-    guard let expression = try? NSRegularExpression(pattern: pattern) else { return redacted }
-    return expression.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
-      withTemplate: redacted)
+    return text
   }
   private static func structured(_ text: String) -> TeaQLValue? {
-    guard let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first,
-      first == "{" || first == "[", let data = text.data(using: .utf8),
-      let value = try? JSONDecoder().decode(TeaQLValue.self, from: data) else { return nil }
-    return value
+    if let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first,
+      first == "{" || first == "[",
+      let data = text.data(using: .utf8),
+      let value = try? JSONDecoder().decode(TeaQLValue.self, from: data) {
+      return value
+    }
+    return nil
   }
   private static func text(_ value: TeaQLValue) -> String {
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    guard let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) else { return redacted }
-    return text
+    if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
+      return text
+    }
+    return redacted
   }
   private static func projected(_ input: String?, policy: Policy, runtime: TeaQLRuntime?, allow: Bool) -> (String?, [String]) {
-    guard let input else { return (nil, []) }
-    if input == redacted { return (input, []) }
-    let raw = structured(input) ?? .string(input)
-    let result = value(raw, entity: policy.target, runtime: runtime,
-      masked: policy.masked, credential: policy.credential, allow: allow)
-    let display: String
-    if case .string(let string) = result { display = string }
-    else { display = result == raw ? input : text(result) }
-    return (display, changed(raw, result))
+    if let input {
+      if input == redacted { return (input, []) }
+      let raw = structured(input) ?? .string(input)
+      let result = value(raw, entity: policy.target, runtime: runtime,
+        masked: policy.masked, credential: policy.credential, allow: allow)
+      let display: String
+      func displayText() -> String {
+        if case .string(let string) = result {
+          return string
+        }
+        return result == raw ? input : text(result)
+      }
+      display = displayText()
+      return (display, changed(raw, result))
+    }
+    return (nil, [])
   }
   private static func system(_ source: String?, rule: String, credential: Bool, secrets: [String]) -> String? {
-    guard let source else { return nil }
-    // Swift's existing diagnostic API uses strings for numeric bounds. Preserve
-    // known bound syntax as a whole, not arbitrary numeric substrings of secrets.
-    let bounds = ["min", "max", "min_str_len", "max_str_len", "min_length", "max_length"]
-    if bounds.contains(rule.lowercased()), source.range(of: "^[+-]?[0-9]+(?:\\.[0-9]+)?$", options: .regularExpression) != nil {
-      return source
+    if let source {
+      // Swift's existing diagnostic API uses strings for numeric bounds. Preserve
+      // known bound syntax as a whole, not arbitrary numeric substrings of secrets.
+      let bounds = ["min", "max", "min_str_len", "max_str_len", "min_length", "max_length"]
+      if bounds.contains(rule.lowercased()), source.range(of: "^[+-]?[0-9]+(?:\\.[0-9]+)?$", options: .regularExpression) != nil {
+        return source
+      }
+      return credential ? redacted : scrub(source, secrets: secrets)
     }
-    return credential ? redacted : scrub(source, secrets: secrets)
+    return nil
   }
   private static func key(_ rule: String) -> String {
     let keys = ["required":"required", "min":"min", "max":"max", "min_str_len":"minLength",
@@ -181,10 +201,13 @@ enum CheckerPrivacy {
       "input": input ?? "[omitted]", "input_len": length.map(String.init) ?? "[omitted]"]
     var output = "", cursor = template.startIndex
     for match in expression.matches(in: template, range: NSRange(template.startIndex..., in: template)) {
-      guard let range = Range(match.range, in: template), let name = Range(match.range(at: 1), in: template) else { continue }
-      let literal = String(template[cursor..<range.lowerBound])
-      output += (builtin ? literal : scrub(literal, secrets: secrets) ?? "") + (values[String(template[name])] ?? "")
-      cursor = range.upperBound
+      if let range = Range(match.range, in: template), let name = Range(match.range(at: 1), in: template) {
+        let literal = String(template[cursor..<range.lowerBound])
+        output += (builtin ? literal : scrub(literal, secrets: secrets) ?? "") + (values[String(template[name])] ?? "")
+        cursor = range.upperBound
+        continue
+      }
+      continue
     }
     let literal = String(template[cursor...])
     return output + (builtin ? literal : scrub(literal, secrets: secrets) ?? "")
@@ -225,22 +248,29 @@ enum CheckerPrivacy {
     let length = previous?.inputLength ?? source.observedLength ?? source.inputValue.map { $0.unicodeScalars.count }
     let automatic = source.message == nil || previous?.automaticMessage == true
     let safeMessage: String?, displayMessage: String?
-    if let catalog, automatic {
-      let k = key(source.ruleID), template = catalog.message(locale, k)
-      let builtin = template == I18nCatalog.builtin.message(locale, k)
-      safeMessage = render(template, source: source, input: safeInput, system: safeSystem,
-        length: length, secrets: safeSecrets, builtin: builtin)
-      displayMessage = render(template, source: source, input: displayInput, system: displaySystem,
-        length: length, secrets: displaySecrets, builtin: builtin)
-    } else if previous?.messageEdited == true && previous?.sensitive == true {
-      // No raw-secret cache is kept to inspect new free text added to a cached
-      // private diagnostic. Rebind through a fresh Checker invocation instead.
-      safeMessage = source.message == nil ? nil : redacted
-      displayMessage = allow ? scrub(source.message, secrets: displaySecrets) : safeMessage
-    } else {
+    func renderMessages() -> (String?, String?) {
+      let safeMessage: String?, displayMessage: String?
+      if let catalog, automatic {
+        let k = key(source.ruleID), template = catalog.message(locale, k)
+        let builtin = template == I18nCatalog.builtin.message(locale, k)
+        safeMessage = render(template, source: source, input: safeInput, system: safeSystem,
+          length: length, secrets: safeSecrets, builtin: builtin)
+        displayMessage = render(template, source: source, input: displayInput, system: displaySystem,
+          length: length, secrets: displaySecrets, builtin: builtin)
+        return (safeMessage, displayMessage)
+      }
+      if previous?.messageEdited == true && previous?.sensitive == true {
+        // No raw-secret cache is kept to inspect new free text added to a cached
+        // private diagnostic. Rebind through a fresh Checker invocation instead.
+        safeMessage = source.message == nil ? nil : redacted
+        displayMessage = allow ? scrub(source.message, secrets: displaySecrets) : safeMessage
+        return (safeMessage, displayMessage)
+      }
       safeMessage = scrub(previous?.safeMessage ?? source.message, secrets: safeSecrets)
       displayMessage = allow ? scrub(source.message, secrets: displaySecrets) : safeMessage
+      return (safeMessage, displayMessage)
     }
+    (safeMessage, displayMessage) = renderMessages()
     var result = CheckResult(ruleID: source.ruleID, location: source.location, inputValue: displayInput,
       systemValue: displaySystem, message: displayMessage, entityType: source.entityType,
       sourceInstancePath: source.sourceInstancePath)

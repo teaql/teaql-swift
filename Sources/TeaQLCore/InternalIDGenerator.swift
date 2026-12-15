@@ -21,17 +21,17 @@ public actor InMemoryInternalIDGenerator: InternalIDGenerator {
   private var levels: [String: Int64] = [:]
 
   public init(initialFloor: Int64 = 0) throws {
-    guard initialFloor >= 0 else { throw InternalIDError.invalidValue(initialFloor) }
+    if !(initialFloor >= 0) { throw InternalIDError.invalidValue(initialFloor) }
     self.initialFloor = initialFloor
   }
 
   public func nextID(for entity: String, context: UserContext) throws -> Int64 {
     try Task.checkCancellation()
-    guard !entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    if entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       throw InternalIDError.invalidEntityName
     }
     let current = levels[entity] ?? initialFloor
-    guard current < Int64.max else { throw InternalIDError.exhausted(entity) }
+    if !(current < Int64.max) { throw InternalIDError.exhausted(entity) }
     let next = current + 1
     levels[entity] = next
     return next

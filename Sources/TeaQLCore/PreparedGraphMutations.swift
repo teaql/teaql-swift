@@ -40,31 +40,41 @@ package final class PreparedGraphMutations: @unchecked Sendable {
   package func bind(source: EntityKey, field: String, target: EntityKey,
     targetEntity: EntityDescriptor, ledger: EntityRoot) throws {
     try lock.withLock {
-      guard required && !sealed else { throw MutationPolicyError.preflightAfterReview }
+      if !(required && !sealed) { throw MutationPolicyError.preflightAfterReview }
       let sourceIdentity = Key.ledger(ObjectIdentifier(ledger), source)
       let targetIdentity = Key.ledger(ObjectIdentifier(ledger), target)
-      guard let queue = queues[targetIdentity], queue.entries.count == 1,
+      if let queue = queues[targetIdentity],
+        queue.entries.count == 1,
         queue.entries[0].original.kind == .create,
         queue.entries[0].original.entity == targetEntity,
-        target.entity == targetEntity.name, case .int(let id) = target.id, id < 0,
-        ledger.isNew(target) else { throw MutationPolicyError.operationOutsideReviewedPlan }
-      if let old = declaredReferences[sourceIdentity]?[field] {
-        guard old.target == targetIdentity && old.entity == targetEntity else {
-          throw MutationPolicyError.operationOutsideReviewedPlan
+        target.entity == targetEntity.name,
+        case .int(let id) = target.id,
+        id < 0,
+        ledger.isNew(target) {
+        if let old = declaredReferences[sourceIdentity]?[field] {
+          if !(old.target == targetIdentity && old.entity == targetEntity) {
+            throw MutationPolicyError.operationOutsideReviewedPlan
+          }
+          return
         }
+        if !(queues[sourceIdentity] == nil) { throw MutationPolicyError.preflightAfterReview }
+        declaredReferences[sourceIdentity, default: [:]][field] = Reference(
+          target: targetIdentity, entity: targetEntity, key: target)
         return
       }
-      guard queues[sourceIdentity] == nil else { throw MutationPolicyError.preflightAfterReview }
-      declaredReferences[sourceIdentity, default: [:]][field] = Reference(
-        target: targetIdentity, entity: targetEntity, key: target)
+      throw MutationPolicyError.operationOutsideReviewedPlan
     }
   }
 
   package func policyReferences(ledger: EntityRoot?, key: EntityKey?) -> [String: MutationPolicyReference]? {
     lock.withLock {
-      guard let ledger, let key,
-        let references = declaredReferences[.ledger(ObjectIdentifier(ledger), key)], !references.isEmpty else { return nil }
-      return references.mapValues { MutationPolicyReference(entity: $0.key.entity, id: $0.key.id) }
+      if let ledger,
+        let key,
+        let references = declaredReferences[.ledger(ObjectIdentifier(ledger), key)],
+        !references.isEmpty {
+        return references.mapValues { MutationPolicyReference(entity: $0.key.entity, id: $0.key.id) }
+      }
+      return nil
     }
   }
 
@@ -72,7 +82,7 @@ package final class PreparedGraphMutations: @unchecked Sendable {
     ledgerKey: EntityKey?, state: EntityRoot.MutationSnapshot?,
     baseline: LoadedEntitySnapshot? = nil, restored: TeaQLRecord = [:]) throws {
     try lock.withLock {
-      guard !sealed else { throw MutationPolicyError.preflightAfterReview }
+      if sealed { throw MutationPolicyError.preflightAfterReview }
       if let ledger, let ledgerKey, let state,
         !state.matches(ledger.mutationSnapshot(ledgerKey)) {
         throw MutationPolicyError.operationOutsideReviewedPlan
@@ -80,11 +90,14 @@ package final class PreparedGraphMutations: @unchecked Sendable {
       let identity = key(original, ledger: ledger, ledgerKey: ledgerKey)
       let references = declaredReferences[identity] ?? [:]
       for (field, reference) in references {
-        guard let property = original.entity.property(named: field), property.isRelation,
+        if let property = original.entity.property(named: field),
+          property.isRelation,
           property.referencedEntity == reference.entity.name,
-          original.values[field] == reference.key.id, fixed.values[field] == reference.key.id else {
-          throw MutationPolicyError.operationOutsideReviewedPlan
+          original.values[field] == reference.key.id,
+          fixed.values[field] == reference.key.id {
+          continue
         }
+        throw MutationPolicyError.operationOutsideReviewedPlan
       }
       queues[identity, default: Queue()].entries.append(
         Entry(original: original, fixed: fixed, ledger: ledger, ledgerKey: ledgerKey, state: state,
@@ -112,27 +125,40 @@ package final class PreparedGraphMutations: @unchecked Sendable {
   /// weaken detection of customer edits during review or execution.
   package func publishFixesAfterReview() throws {
     try lock.withLock {
-      guard !fixesPublished else { return }
+      if fixesPublished { return }
       try validateLedgersLocked()
       for identity in Array(queues.keys) {
-        guard var queue = queues[identity], let first = queue.entries.first,
-          let ledger = first.ledger, let key = first.ledgerKey, let state = first.state else { continue }
-        var differences: TeaQLRecord = [:]
-        for entry in queue.entries {
-          guard key.entity == entry.original.entity.name,
-            entry.original.kind == .create || entry.original.id == key.id else { continue }
-          for (field, value) in entry.fixed.values {
-            guard let property = entry.original.entity.property(named: field),
-              field == (property.modelName ?? property.name), !property.isID, !property.isVersion,
-              !sameMutationRecord([field: value], entry.original.values[field].map { [field: $0] } ?? [:]) else { continue }
-            differences[field] = value
+        if var queue = queues[identity],
+          let first = queue.entries.first,
+          let ledger = first.ledger,
+          let key = first.ledgerKey,
+          let state = first.state {
+          var differences: TeaQLRecord = [:]
+          for entry in queue.entries {
+            if key.entity != entry.original.entity.name ||
+              !(entry.original.kind == .create || entry.original.id == key.id) {
+              continue
+            }
+            for (field, value) in entry.fixed.values {
+              if let property = entry.original.entity.property(named: field),
+                field == (property.modelName ?? property.name),
+                !property.isID,
+                !property.isVersion,
+                !sameMutationRecord([field: value], entry.original.values[field].map { [field: $0] } ?? [:]) {
+                differences[field] = value
+                continue
+              }
+              continue
+            }
+            for (field, value) in entry.restored { differences[field] = value }
           }
-          for (field, value) in entry.restored { differences[field] = value }
+          let published = try ledger.publishValidatedFix(differences, key: key, expected: state,
+            restoring: first.baseline, descriptor: first.original.entity)
+          for i in queue.entries.indices { queue.entries[i].state = published }
+          queues[identity] = queue
+          continue
         }
-        let published = try ledger.publishValidatedFix(differences, key: key, expected: state,
-          restoring: first.baseline, descriptor: first.original.entity)
-        for i in queue.entries.indices { queue.entries[i].state = published }
-        queues[identity] = queue
+        continue
       }
       fixesPublished = true
     }
@@ -146,56 +172,71 @@ package final class PreparedGraphMutations: @unchecked Sendable {
       if !required && queues.isEmpty { sealed = true; return nil }
       sealed = true
       let identity = key(proposed, ledger: ledger, ledgerKey: ledgerKey)
-      guard var queue = queues[identity], queue.consumed < queue.entries.count else {
-        throw MutationPolicyError.operationOutsideReviewedPlan
-      }
-      let entry = queue.entries[queue.consumed]
-      guard !entry.isNoOp else { throw MutationPolicyError.operationOutsideReviewedPlan }
-      guard proposed.kind == entry.original.kind, proposed.entity == entry.original.entity,
-        proposed.id == entry.original.id, proposed.expectedVersion == entry.original.expectedVersion,
-        (sameMutationRecord(proposed.values, entry.original.values)
-          || sameMutationRecord(proposed.values, entry.fixed.values)),
-        sameMutationRecord(proposed.loadedValues, entry.original.loadedValues),
-        proposed.auditReason == entry.original.auditReason || proposed.auditReason == rootComment else {
-        throw MutationPolicyError.operationOutsideReviewedPlan
-      }
-      try validateLedgersLocked()
-      queue.consumed += 1; queues[identity] = queue
-      var mutation = entry.fixed
-      // Resolve only the declared, reviewed relationship. The caller's values
-      // and ledger remain untouched, and arbitrary execution-time FKs still fail.
-      for (field, reference) in entry.references {
-        guard let assigned = assignedIDs[reference.target], mutation.values[field] == reference.key.id else {
+      if var queue = queues[identity], queue.consumed < queue.entries.count {
+        let entry = queue.entries[queue.consumed]
+        if entry.isNoOp { throw MutationPolicyError.operationOutsideReviewedPlan }
+        if proposed.kind != entry.original.kind ||
+          proposed.entity != entry.original.entity ||
+          proposed.id != entry.original.id ||
+          proposed.expectedVersion != entry.original.expectedVersion ||
+          !((sameMutationRecord(proposed.values, entry.original.values)
+                  || sameMutationRecord(proposed.values, entry.fixed.values))) ||
+          !(sameMutationRecord(proposed.loadedValues, entry.original.loadedValues)) ||
+          !(proposed.auditReason == entry.original.auditReason || proposed.auditReason == rootComment) {
           throw MutationPolicyError.operationOutsideReviewedPlan
         }
-        mutation.values[field] = assigned
+        try validateLedgersLocked()
+        queue.consumed += 1; queues[identity] = queue
+        var mutation = entry.fixed
+        // Resolve only the declared, reviewed relationship. The caller's values
+        // and ledger remain untouched, and arbitrary execution-time FKs still fail.
+        for (field, reference) in entry.references {
+          if let assigned = assignedIDs[reference.target], mutation.values[field] == reference.key.id {
+            mutation.values[field] = assigned
+            continue
+          }
+          throw MutationPolicyError.operationOutsideReviewedPlan
+        }
+        // The generated traversal supplies the actual session-owned ancestry;
+        // only responsibility metadata changes, never reviewed business values.
+        mutation.auditReason = proposed.auditReason
+        mutation.mutationLineage = proposed.mutationLineage
+        return mutation
       }
-      // The generated traversal supplies the actual session-owned ancestry;
-      // only responsibility metadata changes, never reviewed business values.
-      mutation.auditReason = proposed.auditReason
-      mutation.mutationLineage = proposed.mutationLineage
-      return mutation
+      throw MutationPolicyError.operationOutsideReviewedPlan
     }
   }
 
   package func recordAssignedID(_ mutation: Mutation, result: MutationResult,
     ledger: EntityRoot?, source: EntityKey?) throws {
     try lock.withLock {
-      guard mutation.kind == .create, result.affectedRows > 0, let ledger, let source,
-        case .int(let temporary) = source.id, temporary < 0 else { return }
-      let identity = Key.ledger(ObjectIdentifier(ledger), source)
-      guard let queue = queues[identity], queue.consumed == 1, queue.entries.count == 1,
-        queue.entries[0].original.entity == mutation.entity else { return }
-      let property = mutation.entity.idProperty
-      let aliases = property.map { [$0.name, $0.modelName ?? $0.name, $0.column] } ?? ["id"]
-      guard let record = result.persistedRecord,
-        let value = aliases.lazy.compactMap({ record[$0] }).first,
-        case .int(let id) = value, id > 0,
-        result.generatedValues["id"].map({ $0 == value }) ?? true else {
-        throw MutationPolicyError.operationOutsideReviewedPlan
+      if mutation.kind == .create,
+        result.affectedRows > 0,
+        let ledger,
+        let source,
+        case .int(let temporary) = source.id,
+        temporary < 0 {
+        let identity = Key.ledger(ObjectIdentifier(ledger), source)
+        if let queue = queues[identity],
+          queue.consumed == 1,
+          queue.entries.count == 1,
+          queue.entries[0].original.entity == mutation.entity {
+          let property = mutation.entity.idProperty
+          let aliases = property.map { [$0.name, $0.modelName ?? $0.name, $0.column] } ?? ["id"]
+          if let record = result.persistedRecord,
+            let value = aliases.lazy.compactMap({ record[$0] }).first,
+            case .int(let id) = value,
+            id > 0,
+            result.generatedValues["id"].map({ $0 == value }) ?? true {
+            if !(assignedIDs[identity] == nil) { throw MutationPolicyError.operationOutsideReviewedPlan }
+            assignedIDs[identity] = value
+            return
+          }
+          throw MutationPolicyError.operationOutsideReviewedPlan
+        }
+        return
       }
-      guard assignedIDs[identity] == nil else { throw MutationPolicyError.operationOutsideReviewedPlan }
-      assignedIDs[identity] = value
+      return
     }
   }
 

@@ -77,15 +77,18 @@ public struct ExecutableHTTPTool: Sendable {
   fileprivate let transport: any HTTPTransport
 
   public func execute() async throws -> String {
-    guard !intent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    if intent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       throw ToolError.blankIntent
     }
-    guard let endpoint = URL(string: url), let scheme = endpoint.scheme,
-          scheme == "http" || scheme == "https" else { throw ToolError.invalidURL(url) }
-    let (data, status) = try await transport.send(method: method, url: endpoint, body: body)
-    guard (200..<300).contains(status) else { throw ToolError.httpStatus(status) }
-    guard let text = String(data: data, encoding: .utf8) else { throw ToolError.invalidUTF8 }
-    return text
+    if let endpoint = URL(string: url), let scheme = endpoint.scheme, scheme == "http" || scheme == "https" {
+      let (data, status) = try await transport.send(method: method, url: endpoint, body: body)
+      if !((200..<300).contains(status)) { throw ToolError.httpStatus(status) }
+      if let text = String(data: data, encoding: .utf8) {
+        return text
+      }
+      throw ToolError.invalidUTF8
+    }
+    throw ToolError.invalidURL(url)
   }
 }
 
@@ -103,9 +106,11 @@ public struct ContextTools: Sendable {
   public static func of(_ context: UserContext) -> ContextTools { builder(context).build() }
   public func has(_ token: HTTPToolToken) -> Bool { httpTransport != nil }
   public func get(_ token: HTTPToolToken) throws -> HTTPTool {
-    guard let transport = httpTransport else { throw ToolError.unavailable(token.id) }
-    guard policy.allows(id: token.id, risk: token.risk) else { throw ToolError.denied(token.id) }
-    return HTTPTool(transport: transport)
+    if let transport = httpTransport {
+      if !(policy.allows(id: token.id, risk: token.risk)) { throw ToolError.denied(token.id) }
+      return HTTPTool(transport: transport)
+    }
+    throw ToolError.unavailable(token.id)
   }
   public func requireUnknown(_ id: String) throws -> Never { throw ToolError.unavailable(id) }
 }

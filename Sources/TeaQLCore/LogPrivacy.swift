@@ -9,13 +9,16 @@ enum LogPrivacy {
   static func loadedMutationSource(_ mutation: Mutation) -> SQLExecutionMetadata {
     var values: [TeaQLValue] = [], policies: [SQLParameterLogPolicy] = []
     for property in mutation.entity.properties {
-      guard let value = mutation.loadedValues[property.name] else { continue }
-      let names = [property.name, property.modelName ?? property.name, property.column]
-      let policy: SQLParameterLogPolicy = names.contains(where: credential) ? .credential
-        : mutation.entity.auditMaskFields.map { fields in
-          names.contains(where: fields.contains) ? .masked : .plain
-        } ?? .unknown
-      values.append(value); policies.append(policy)
+      if let value = mutation.loadedValues[property.name] {
+        let names = [property.name, property.modelName ?? property.name, property.column]
+        let policy: SQLParameterLogPolicy = names.contains(where: credential) ? .credential
+          : mutation.entity.auditMaskFields.map { fields in
+            names.contains(where: fields.contains) ? .masked : .plain
+          } ?? .unknown
+        values.append(value); policies.append(policy)
+        continue
+      }
+      continue
     }
     return SQLExecutionMetadata(operation: .select, parameterizedSQL: "", parameters: values,
       debugSQL: "", elapsedMicros: 0, resultSummary: "", parameterLogPolicies: policies, generatedSQL: true)
@@ -46,7 +49,7 @@ enum LogPrivacy {
     func emit() {
       lock.lock()
       defer { lock.unlock() }
-      guard !emitted else { return }
+      if emitted { return }
       emitted = true
       FileHandle.standardError.write(Data("[TeaQL WARNING] Sensitive plaintext logging enabled; business data may be written to disk. Credentials remain redacted.\n".utf8))
     }
@@ -54,7 +57,7 @@ enum LogPrivacy {
   private static let warning = WarningState()
   static func accepts(_ value: String?) -> Bool { value == acknowledgement }
   static func plaintextEnabled() -> Bool {
-    guard accepts(ProcessInfo.processInfo.environment[environmentName]) else { return false }
+    if !(accepts(ProcessInfo.processInfo.environment[environmentName])) { return false }
     warning.emit()
     return true
   }
@@ -135,7 +138,7 @@ enum LogPrivacy {
   static func inheritIntent(_ current: SQLExecutionMetadata?,
                             inherited: SQLExecutionMetadata?) -> SQLExecutionMetadata? {
     let sources = [inherited, current].compactMap { $0 }
-    guard !sources.isEmpty else { return nil }
+    if sources.isEmpty { return nil }
     return SQLExecutionMetadata(operation: .select, parameterizedSQL: "",
       parameters: sources.flatMap(\.parameters), debugSQL: "", elapsedMicros: 0, resultSummary: "",
       parameterLogPolicies: sources.flatMap { policies($0) }, generatedSQL: true)
@@ -188,12 +191,16 @@ enum LogPrivacy {
       // only a matching canonical prefix; scrub any free-form suffix normally.
       for (count, label) in [(source.affectedRows, " rows affected"),
                              (source.resultCount, " rows returned")] {
-        guard let count else { continue }
-        let prefix = "\(count)\(label)"
-        guard text.hasPrefix(prefix) else { continue }
-        let suffix = String(text.dropFirst(prefix.count))
-        guard suffix.isEmpty || suffix.first == ";" || suffix.first == " " || suffix.first == "," else { continue }
-        return prefix + safe(suffix, values: hidden)
+        if let count {
+          let prefix = "\(count)\(label)"
+          if !(text.hasPrefix(prefix)) { continue }
+          let suffix = String(text.dropFirst(prefix.count))
+          if !(suffix.isEmpty || suffix.first == ";" || suffix.first == " " || suffix.first == ",") {
+            continue
+          }
+          return prefix + safe(suffix, values: hidden)
+        }
+        continue
       }
       return safe(text, values: hidden)
     }

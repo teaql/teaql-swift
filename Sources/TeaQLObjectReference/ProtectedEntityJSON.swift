@@ -17,9 +17,7 @@ public struct ProtectedEntityJSON: Sendable {
     },
     warn: (@Sendable (String, ObjectLocation) -> Void)? = nil
   ) throws {
-    guard context.runtime.objectReferenceCodec != nil else {
-      throw ObjectReferenceError(.unavailable)
-    }
+    if context.runtime.objectReferenceCodec == nil { throw ObjectReferenceError(.unavailable) }
     self.context = context
     self.mode = mode
     self.typeName = typeName
@@ -58,11 +56,9 @@ public struct ProtectedEntityJSON: Sendable {
     return result
   }
   func validate(_ descriptor: EntityDescriptor, _ path: ObjectLocation) throws {
-    guard
-      !descriptor.properties.contains(where: {
-        aliases($0, in: descriptor).contains("_secureDocRef")
-      })
-    else {
+    if !(!descriptor.properties.contains(where: {
+            aliases($0, in: descriptor).contains("_secureDocRef")
+          })) {
       throw ObjectReferenceError(.collision, path)
     }
   }
@@ -94,20 +90,29 @@ private final class OutputIdentity {
   var version: Int64?
   var encountered: Set<String> = []
   func take(_ value: (any Encodable)?, property: PropertyDescriptor, path: ObjectLocation) throws {
-    guard encountered.insert(property.name).inserted else {
+    if !(encountered.insert(property.name).inserted) {
       throw ObjectReferenceError(.duplicate, path)
     }
-    guard let value else { return }
-    let n: Int64?
-    switch value {
-    case let x as Int64: n = x
-    case let x as Int: n = Int64(exactly: x)
-    case let x as UInt64: n = Int64(exactly: x)
-    case let x as String: n = Int64(x)
-    default: n = nil
+    if let value {
+      let n: Int64?
+      switch value {
+      case let x as Int64: n = x
+      case let x as Int: n = Int64(exactly: x)
+      case let x as UInt64: n = Int64(exactly: x)
+      case let x as String: n = Int64(x)
+      default: n = nil
+      }
+      if let n {
+        if property.isID {
+          id = n
+          return
+        }
+        version = n
+        return
+      }
+      throw ObjectReferenceError(.protectFailed, path)
     }
-    guard let n else { throw ObjectReferenceError(.protectFailed, path) }
-    if property.isID { id = n } else { version = n }
+    return
   }
 }
 
@@ -133,16 +138,17 @@ private struct Outbound: Encodable {
       return
     }
     let modelType = binding.typeName(descriptor)
-    guard let id = identity.id, let version = identity.version else {
-      binding.warn(modelType, path)
+    if let id = identity.id, let version = identity.version {
+      do {
+        let identity = entity as? any ObjectReferenceIdentity ?? ObjectIdentity(id, version)
+        let token = try binding.context.protectObjectReference(modelType, identity: identity)
+        var keyed = encoder.container(keyedBy: Key.self)
+        try keyed.encode(token, forKey: Key("_secureDocRef"))
+      } catch let failure as ObjectReferenceError { throw ObjectReferenceError(failure.code, path) }
       return
     }
-    do {
-      let identity = entity as? any ObjectReferenceIdentity ?? ObjectIdentity(id, version)
-      let token = try binding.context.protectObjectReference(modelType, identity: identity)
-      var keyed = encoder.container(keyedBy: Key.self)
-      try keyed.encode(token, forKey: Key("_secureDocRef"))
-    } catch let failure as ObjectReferenceError { throw ObjectReferenceError(failure.code, path) }
+    binding.warn(modelType, path)
+    return
   }
 }
 
@@ -169,7 +175,7 @@ private struct OutputFields<K: CodingKey>: KeyedEncodingContainerProtocol {
   }
   private func capture(_ value: (any Encodable)?, _ key: K) throws -> Bool {
     let name = key.stringValue
-    guard name != "_secureDocRef" else { throw ObjectReferenceError(.collision, host.path) }
+    if name == "_secureDocRef" { throw ObjectReferenceError(.collision, host.path) }
     if let property = host.descriptor.properties.first(where: {
       host.binding.aliases($0, in: host.descriptor).contains(name)
     }),
@@ -185,24 +191,27 @@ private struct OutputFields<K: CodingKey>: KeyedEncodingContainerProtocol {
     if try capture(object, key) { return }
     let field = host.descriptor.property(named: key.stringValue)
     let path = host.path.property(field?.modelName ?? key.stringValue)
-    guard let object else {
-      try base.encodeNil(forKey: key)
+    if let object {
+      if let entity = object as? any TeaQLEntity {
+        try base.encode(Outbound(host.binding, entity, path), forKey: key)
+        return
+      }
+      if let values = object as? any ArrayValues, let entities = values.objects as? [any TeaQLEntity] {
+        try base.encode(
+          entities.enumerated().map { Outbound(host.binding, $0.element, path.index($0.offset)) },
+          forKey: key)
+        return
+      }
+      if let field, field.isRelation {
+        host.binding.warn(field.referencedEntity ?? field.name, path)
+        try base.encode([String: String](), forKey: key)
+        return
+      }
+      try base.encode(value, forKey: key)
       return
     }
-    if let entity = object as? any TeaQLEntity {
-      try base.encode(Outbound(host.binding, entity, path), forKey: key)
-    } else if let values = object as? any ArrayValues,
-      let entities = values.objects as? [any TeaQLEntity]
-    {
-      try base.encode(
-        entities.enumerated().map { Outbound(host.binding, $0.element, path.index($0.offset)) },
-        forKey: key)
-    } else if let field, field.isRelation {
-      host.binding.warn(field.referencedEntity ?? field.name, path)
-      try base.encode([String: String](), forKey: key)
-    } else {
-      try base.encode(value, forKey: key)
-    }
+    try base.encodeNil(forKey: key)
+    return
   }
   mutating func nestedContainer<N: CodingKey>(keyedBy type: N.Type, forKey key: K)
     -> KeyedEncodingContainer<N>

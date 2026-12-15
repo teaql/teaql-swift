@@ -101,7 +101,7 @@ private struct CatalogFile:Codable,Sendable{let schema:String;let defaultLocale:
 public final class I18nCatalog:@unchecked Sendable{
   private let file:CatalogFile;private let fallback:CatalogFile?
   public static let builtin:I18nCatalog={let url=Bundle.module.url(forResource:"builtin-messages-v1",withExtension:"json")!;return try! I18nCatalog(data:Data(contentsOf:url))}()
-  public init(data:Data,fallback:I18nCatalog?=nil)throws{let value=try JSONDecoder().decode(CatalogFile.self,from:data);guard value.schema=="teaql.i18n/v1" else{throw CocoaError(.fileReadCorruptFile)};for code in value.locales.keys{_ = try TeaQLLocale.parse(code)};file=value;self.fallback=fallback?.file}
+  public init(data:Data,fallback:I18nCatalog?=nil)throws{let value=try JSONDecoder().decode(CatalogFile.self,from:data);if !(value.schema=="teaql.i18n/v1") { throw CocoaError(.fileReadCorruptFile) };for code in value.locales.keys{_ = try TeaQLLocale.parse(code)};file=value;self.fallback=fallback?.file}
   public func message(_ locale:TeaQLLocale,_ key:String)->String{file.locales[locale.rawValue]?.messages[key] ?? fallback?.locales[locale.rawValue]?.messages[key] ?? file.locales["en"]?.messages[key] ?? fallback?.locales["en"]?.messages[key] ?? key}
   func applicationMessage(_ locale: TeaQLLocale, _ key: String) -> String? {
     self === Self.builtin ? nil : file.locales[locale.rawValue]?.messages[key]

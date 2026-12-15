@@ -16,12 +16,14 @@ import Foundation
   /// A loaded detail is reusable only if it still describes this exact FK.
   /// Missing details for a non-null FK stay NotLoaded, never loaded-null.
   public func forwardMatches<Entity: TeaQLEntity>(_ foreignKey: TeaQLValue?, related: SmartList<Entity>) -> Bool {
-    guard related.isLoaded, let foreignKey else { return false }
-    switch foreignKey {
-    case .null: return related.isEmpty
-    case .int(let id): return related.count == 1 && related.first?.id == id
-    default: return false
+    if related.isLoaded, let foreignKey {
+      switch foreignKey {
+      case .null: return related.isEmpty
+      case .int(let id): return related.count == 1 && related.first?.id == id
+      default: return false
+      }
     }
+    return false
   }
 
   /// Overlay only originally selected scalars. Unchanged partial views must not
@@ -37,10 +39,13 @@ import Foundation
     var result: TeaQLRecord = [:]
     for property in Entity.descriptor.properties {
       let aliases = [property.name, property.modelName ?? property.name, property.column]
-      guard aliases.contains(where: { submitted[$0] != nil }) else { continue }
+      if !(aliases.contains(where: { submitted[$0] != nil })) { continue }
       let value = aliases.lazy.compactMap { (persisted ?? original)[$0] }.first
-      if let value { result[property.name] = value }
-      else if persisted != nil {
+      if let value {
+        result[property.name] = value
+        continue
+      }
+      if persisted != nil {
         throw TeaQLError.execution("PERSISTED_FIELD_MISSING: \(Entity.descriptor.name).\(property.modelName ?? property.name)")
       }
     }

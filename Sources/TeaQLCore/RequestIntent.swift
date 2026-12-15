@@ -22,11 +22,11 @@ private func requiredIntent(_ text: String?, kind: String, field: String) throws
     default: false
     }
   }
-  guard let text, !text.unicodeScalars.allSatisfy({ whitespace($0.value) }) else {
-    throw RequestIntentError(code: field == "purpose" ? "QUERY_PURPOSE_REQUIRED" : "REQUEST_COMMENT_REQUIRED",
-      field: field, requestKind: kind)
+  if let text, !text.unicodeScalars.allSatisfy({ whitespace($0.value) }) {
+    return text
   }
-  return text
+  throw RequestIntentError(code: field == "purpose" ? "QUERY_PURPOSE_REQUIRED" : "REQUEST_COMMENT_REQUIRED",
+    field: field, requestKind: kind)
 }
 
 public struct QueryIntent: Sendable, Hashable, Codable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -101,15 +101,15 @@ public struct QueryRequest: Sendable {
     Self(query: query, scope: scope, originEntity: originEntity)
   }
   package func derive(_ query: SelectQuery) throws -> Self {
-    guard let child = query.requestScope, child !== scope, child.root === scope.root else {
-      throw TeaQLError.execution("QUERY_SCOPE_OWNER_MISMATCH")
+    if let child = query.requestScope, child !== scope, child.root === scope.root {
+      return derive(query, scope: child)
     }
-    return derive(query, scope: child)
+    throw TeaQLError.execution("QUERY_SCOPE_OWNER_MISMATCH")
   }
   package func bindingTree() throws -> Self {
-    guard !invalidOwner else { throw TeaQLError.execution("QUERY_SCOPE_OWNER_MISMATCH") }
+    if invalidOwner { throw TeaQLError.execution("QUERY_SCOPE_OWNER_MISMATCH") }
     func bind(_ body: SelectQuery, _ owner: QueryRequestScope, depth: Int = 0) throws -> SelectQuery {
-      guard depth < 128 else { throw TeaQLError.execution("QUERY_SCOPE_DEPTH_EXCEEDED") }
+      if !(depth < 128) { throw TeaQLError.execution("QUERY_SCOPE_DEPTH_EXCEEDED") }
       var result = body
       result.requestScope = owner; result.comment = owner.comment; result.purpose = owner.purpose
       func local(_ query: SelectQuery) -> String? {
@@ -143,16 +143,20 @@ public struct QueryRequest: Sendable {
       result.relationAggregates = try body.relationAggregates.map { aggregate in
         let child = aggregate.query.makeQuery()
         let nested: QueryRequestScope
-        if let facet = owner.parent, facet.isFacet {
-          let helper = facet.helper(entity: child.entity.name, comment: "aggregate \(facet.relation)")
-          if let comment = local(child) {
-            nested = try helper.child(entity: child.entity.name, comment: comment)
-          } else { nested = helper }
-        } else if let operation = aggregate.operation, local(child) == nil {
-          nested = owner.derive(operation)
-        } else {
-          nested = try ownedChild(child, operation: aggregate.operation)
+        func nestedScope() throws -> QueryRequestScope {
+          if let facet = owner.parent, facet.isFacet {
+            let helper = facet.helper(entity: child.entity.name, comment: "aggregate \(facet.relation)")
+            if let comment = local(child) {
+              return try helper.child(entity: child.entity.name, comment: comment)
+            }
+            return helper
+          }
+          if let operation = aggregate.operation, local(child) == nil {
+            return owner.derive(operation)
+          }
+          return try ownedChild(child, operation: aggregate.operation)
         }
+        nested = try nestedScope()
         return RelationAggregateLoad(relationName: aggregate.relationName, foreignKey: aggregate.foreignKey,
           alias: aggregate.alias, query: try bind(child, nested, depth: depth + 1),
           singleResult: aggregate.singleResult, operation: aggregate.operation)

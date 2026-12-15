@@ -22,49 +22,64 @@ struct Input: Decoder {
   }
   func prepare(_ schema: EntityDescriptor) throws -> Input {
     try binding.validate(schema, path)
-    guard case .object(let incoming) = node else { throw ObjectReferenceError(.rawIdentity, path) }
-    guard let id = schema.idProperty, let version = schema.versionProperty else {
+    if case .object(let incoming) = node {
+      if let id = schema.idProperty, let version = schema.versionProperty {
+        let idNames = binding.aliases(id, in: schema)
+        let versionNames = binding.aliases(version, in: schema)
+        var seenId = false
+        var seenVersion = false
+        var token: OrderedJSON?
+        var plain: [(String, OrderedJSON)] = []
+        for (key, value) in incoming {
+          if key == "_secureDocRef" {
+            if token != nil { throw ObjectReferenceError(.duplicate, path) }
+            token = value
+            continue
+          }
+          if idNames.contains(key) {
+            if seenId { throw ObjectReferenceError(.duplicate, path) }
+            seenId = true
+            continue
+          }
+          if versionNames.contains(key) {
+            if seenVersion { throw ObjectReferenceError(.duplicate, path) }
+            seenVersion = true
+            continue
+          }
+          plain.append((key, value))
+        }
+        if !(!seenId && !seenVersion) { throw ObjectReferenceError(.rawIdentity, path) }
+        let mode = binding.mode(path)
+        switch token {
+        case let token?:
+          switch token {
+          case .scalar(let bytes):
+            switch try? JSONDecoder().decode(String.self, from: bytes) {
+            case let ref?:
+              if ref.isEmpty { throw ObjectReferenceError(.invalid, path) }
+              if mode == .createOnly { throw ObjectReferenceError(.inputMode, path) }
+              do {
+                let identity = try binding.context.restoreObjectReference(
+                  ref, expectedType: binding.typeName(schema))
+                plain.append((id.name, .scalar(Data(String(identity.id).utf8))))
+                plain.append((version.name, .scalar(Data(String(identity.version).utf8))))
+              } catch let failure as ObjectReferenceError { throw ObjectReferenceError(failure.code, path) }
+            default:
+              throw ObjectReferenceError(.invalid, path)
+            }
+          default:
+            throw ObjectReferenceError(.invalid, path)
+          }
+        default:
+          if mode == .existingOnly {
+            throw ObjectReferenceError(.required, path)
+          }
+        }
+        return Input(binding: binding, node: .object(plain), path: path, descriptor: schema)
+      }
       throw ObjectReferenceError(.unavailable, path)
     }
-    let idNames = binding.aliases(id, in: schema)
-    let versionNames = binding.aliases(version, in: schema)
-    var seenId = false
-    var seenVersion = false
-    var token: OrderedJSON?
-    var plain: [(String, OrderedJSON)] = []
-    for (key, value) in incoming {
-      if key == "_secureDocRef" {
-        guard token == nil else { throw ObjectReferenceError(.duplicate, path) }
-        token = value
-      } else if idNames.contains(key) {
-        guard !seenId else { throw ObjectReferenceError(.duplicate, path) }
-        seenId = true
-      } else if versionNames.contains(key) {
-        guard !seenVersion else { throw ObjectReferenceError(.duplicate, path) }
-        seenVersion = true
-      } else {
-        plain.append((key, value))
-      }
-    }
-    guard !seenId && !seenVersion else { throw ObjectReferenceError(.rawIdentity, path) }
-    let mode = binding.mode(path)
-    if let token {
-      guard case .scalar(let bytes) = token,
-        let ref = try? JSONDecoder().decode(String.self, from: bytes), !ref.isEmpty
-      else {
-        throw ObjectReferenceError(.invalid, path)
-      }
-      guard mode != .createOnly else { throw ObjectReferenceError(.inputMode, path) }
-      do {
-        let identity = try binding.context.restoreObjectReference(
-          ref, expectedType: binding.typeName(schema))
-        plain.append((id.name, .scalar(Data(String(identity.id).utf8))))
-        plain.append((version.name, .scalar(Data(String(identity.version).utf8))))
-      } catch let failure as ObjectReferenceError { throw ObjectReferenceError(failure.code, path) }
-    } else if mode == .existingOnly {
-      throw ObjectReferenceError(.required, path)
-    }
-    return Input(binding: binding, node: .object(plain), path: path, descriptor: schema)
+    throw ObjectReferenceError(.rawIdentity, path)
   }
 
   func child(_ key: String, _ value: OrderedJSON) throws -> Input {
@@ -75,9 +90,10 @@ struct Input: Decoder {
       case .object: break
       case .array(let items):
         for (index, item) in items.enumerated() {
-          guard case .object = item else {
-            throw ObjectReferenceError(.rawIdentity, at.index(index))
+          if case .object = item {
+            continue
           }
+          throw ObjectReferenceError(.rawIdentity, at.index(index))
         }
       case .scalar where !value.isNull: throw ObjectReferenceError(.rawIdentity, at)
       case .scalar: break
@@ -86,13 +102,17 @@ struct Input: Decoder {
     return Input(binding: binding, node: value, path: at)
   }
   func container<K: CodingKey>(keyedBy type: K.Type) throws -> KeyedDecodingContainer<K> {
-    guard case .object(let pairs) = node else { throw wrongType }
-    return .init(
-      Fields<K>(input: self, values: Dictionary(pairs, uniquingKeysWith: { _, latest in latest })))
+    if case .object(let pairs) = node {
+      return .init(
+        Fields<K>(input: self, values: Dictionary(pairs, uniquingKeysWith: { _, latest in latest })))
+    }
+    throw wrongType
   }
   func unkeyedContainer() throws -> UnkeyedDecodingContainer {
-    guard case .array(let values) = node else { throw wrongType }
-    return Items(input: self, values: values)
+    if case .array(let values) = node {
+      return Items(input: self, values: values)
+    }
+    throw wrongType
   }
   func singleValueContainer() throws -> SingleValueDecodingContainer { Single(input: self) }
 }
@@ -104,11 +124,11 @@ private struct Fields<K: CodingKey>: KeyedDecodingContainerProtocol {
   var allKeys: [K] { values.keys.compactMap { K(stringValue: $0) } }
   func contains(_ key: K) -> Bool { values[key.stringValue] != nil }
   private func at(_ key: K) throws -> Input {
-    guard let value = values[key.stringValue] else {
-      throw DecodingError.keyNotFound(
-        key, .init(codingPath: codingPath, debugDescription: "Required JSON member missing"))
+    if let value = values[key.stringValue] {
+      return try input.child(key.stringValue, value)
     }
-    return try input.child(key.stringValue, value)
+    throw DecodingError.keyNotFound(
+      key, .init(codingPath: codingPath, debugDescription: "Required JSON member missing"))
   }
   func decodeNil(forKey key: K) throws -> Bool { try at(key).node.isNull }
   func decode<T: Decodable>(_ type: T.Type, forKey key: K) throws -> T { try at(key).read(type) }
@@ -129,7 +149,7 @@ private struct Items: UnkeyedDecodingContainer {
   var isAtEnd: Bool { currentIndex >= values.count }
   var codingPath: [CodingKey] { input.codingPath }
   private mutating func next() throws -> Input {
-    guard !isAtEnd else { throw input.wrongType }
+    if isAtEnd { throw input.wrongType }
     defer { currentIndex += 1 }
     return Input(
       binding: input.binding, node: values[currentIndex], path: input.path.index(currentIndex))
@@ -199,12 +219,16 @@ extension ProtectedEntityJSON {
       case (.property(let key), .object(let members)):
         position = position.property(key)
         let values = members.filter { $0.0 == key }
-        guard values.count <= 1 else { throw ObjectReferenceError(.duplicate, position) }
-        guard let first = values.first else { throw ObjectReferenceError(.required, position) }
-        node = first.1
+        if !(values.count <= 1) { throw ObjectReferenceError(.duplicate, position) }
+        switch values.first {
+        case let first?:
+          node = first.1
+        default:
+          throw ObjectReferenceError(.required, position)
+        }
       case (.index(let index), .array(let items)):
         position = position.index(index)
-        guard items.indices.contains(index) else { throw ObjectReferenceError(.required, position) }
+        if !(items.indices.contains(index)) { throw ObjectReferenceError(.required, position) }
         node = items[index]
       default: throw ObjectReferenceError(.inputMode, position)
       }

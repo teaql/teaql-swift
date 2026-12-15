@@ -154,13 +154,16 @@ package func pendingMutationRecord<E: TeaQLEntity>(
   var values = entity.toMutationRecord()
   if let rooted {
     let pending = rooted.teaqlEntityRoot.change(rooted.teaqlEntityKey)
-    if entity.id != 0 {
-      if !pending.isEmpty { values = pending }
-    } else {
+    func mergePending() {
+      if entity.id != 0 {
+        if !pending.isEmpty { values = pending }
+        return
+      }
       // New entities retain their complete scalar shape, with pending canonical
       // fields (including symbolic references) taking precedence over defaults.
       values.merge(pending) { _, intended in intended }
     }
+    mergePending()
   }
   return values
 }

@@ -21,11 +21,14 @@ public func normalizeWireInput(_ input:[String:TeaQLValue],metadata:WireEntityMe
   var values:[String:TeaQLValue]=[:],paths:[String:String]=[:],submitted:[String:String]=[:]
   for (name,value) in input {
     let pointer="\(parentPointer)/\(name.replacingOccurrences(of:"~",with:"~0").replacingOccurrences(of:"/",with:"~1"))"
-    guard let field=lookup[name] else{throw WireInputError(code:.unknownField,instancePath:pointer,message:"Unknown \(metadata.entityType) field '\(name)'")}
-    if let previous=submitted[field.canonicalName]{throw WireInputError(code:.fieldCollision,instancePath:pointer,message:"Fields '\(previous)' and '\(name)' both map to canonical field '\(field.canonicalName)'")}
-    submitted[field.canonicalName]=name;values[field.canonicalName]=value
-    // The supplied ancestor boundary is already escaped; standard leaves must retain it too.
-    if name != field.wireName || !parentPointer.isEmpty { paths[field.canonicalName]=pointer }
+    if let field=lookup[name] {
+      if let previous=submitted[field.canonicalName]{throw WireInputError(code:.fieldCollision,instancePath:pointer,message:"Fields '\(previous)' and '\(name)' both map to canonical field '\(field.canonicalName)'")}
+      submitted[field.canonicalName]=name;values[field.canonicalName]=value
+      // The supplied ancestor boundary is already escaped; standard leaves must retain it too.
+      if name != field.wireName || !parentPointer.isEmpty { paths[field.canonicalName]=pointer }
+      continue
+    }
+    throw WireInputError(code:.unknownField,instancePath:pointer,message:"Unknown \(metadata.entityType) field '\(name)'")
   }
   return NormalizedWireInput(values:values,sourceInstancePaths:paths)
 }
@@ -33,8 +36,9 @@ public func retainSubmittedPaths(_ results: [CheckResult], normalized: Normalize
   results.map { result in
     // A one-object map cannot resolve a descendant's complete source path.
     // Preserve the pointer attached by the child's own normalization boundary.
-    guard result.location.segments.count == 1,
-          case .property(let canonical) = result.location.segments[0] else { return result }
-    return result.replacing(sourceInstancePath: normalized.sourceInstancePaths[canonical] ?? result.sourceInstancePath)
+    if result.location.segments.count == 1, case .property(let canonical) = result.location.segments[0] {
+      return result.replacing(sourceInstancePath: normalized.sourceInstancePaths[canonical] ?? result.sourceInstancePath)
+    }
+    return result
   }
 }

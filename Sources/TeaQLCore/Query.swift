@@ -290,18 +290,18 @@ public struct SelectQuery: Sendable, Hashable, Codable {
 
   public func validatedForExecution() throws -> Self {
     _ = try QueryIntent(comment: comment, purpose: purpose)
-    guard hardLimit > 0, hardLimit <= Self.defaultHardLimit else {
+    if !(hardLimit > 0) || !(hardLimit <= Self.defaultHardLimit) {
       throw TeaQLError.invalidHardLimit(hardLimit)
     }
     if let limit {
-      guard limit > 0 else { throw TeaQLError.invalidLimit(limit) }
+      if !(limit > 0) { throw TeaQLError.invalidLimit(limit) }
       if requestScope?.parent == nil {
-        guard limit <= hardLimit else {
+        if !(limit <= hardLimit) {
           throw TeaQLError.hardLimitExceeded(limit: limit, hardLimit: hardLimit)
         }
       }
     }
-    guard offset >= 0 else { throw TeaQLError.invalidOffset(offset) }
+    if !(offset >= 0) { throw TeaQLError.invalidOffset(offset) }
     var validated = self
     // Entity projections preserve persistence identity and relation assembly
     // keys. Aggregate/group results are not entity rows and must stay unchanged.

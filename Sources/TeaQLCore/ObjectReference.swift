@@ -36,21 +36,25 @@ extension UserContext {
   public func protectObjectReference(_ type: String, identity: any ObjectReferenceIdentity) throws
     -> String
   {
-    guard let codec = runtime.objectReferenceCodec else { throw ObjectReferenceError(.unavailable) }
-    do {
-      let ref = try codec.protect(self, type: type, identity: identity)
-      guard !ref.isEmpty else { throw ObjectReferenceError(.protectFailed) }
-      return ref
-    } catch let failure as ObjectReferenceError { throw failure } catch {
-      throw ObjectReferenceError(.protectFailed)
+    if let codec = runtime.objectReferenceCodec {
+      do {
+        let ref = try codec.protect(self, type: type, identity: identity)
+        if ref.isEmpty { throw ObjectReferenceError(.protectFailed) }
+        return ref
+      } catch let failure as ObjectReferenceError { throw failure } catch {
+        throw ObjectReferenceError(.protectFailed)
+      }
     }
+    throw ObjectReferenceError(.unavailable)
   }
   public func restoreObjectReference(_ reference: String, expectedType: String) throws
     -> any ObjectReferenceIdentity
   {
-    guard let codec = runtime.objectReferenceCodec else { throw ObjectReferenceError(.unavailable) }
-    do { return try codec.restore(self, reference: reference, type: expectedType) } catch let
-      failure as ObjectReferenceError
-    { throw failure } catch { throw ObjectReferenceError(.restoreFailed) }
+    if let codec = runtime.objectReferenceCodec {
+      do { return try codec.restore(self, reference: reference, type: expectedType) } catch let
+        failure as ObjectReferenceError
+      { throw failure } catch { throw ObjectReferenceError(.restoreFailed) }
+    }
+    throw ObjectReferenceError(.unavailable)
   }
 }

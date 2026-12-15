@@ -1,7 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
-#else
+#endif
+#if !canImport(Darwin)
 import Glibc
 #endif
 
@@ -21,21 +22,24 @@ public struct RuntimeLoggingOptions: Sendable {
 private func loggingOpen(_ path: String, _ flags: Int32) -> Int32 {
   #if canImport(Darwin)
   return Darwin.open(path, flags, mode_t(0o600))
-  #else
+  #endif
+  #if !canImport(Darwin)
   return Glibc.open(path, flags, mode_t(0o600))
   #endif
 }
 private func loggingClose(_ descriptor: Int32) -> Int32 {
   #if canImport(Darwin)
   return Darwin.close(descriptor)
-  #else
+  #endif
+  #if !canImport(Darwin)
   return Glibc.close(descriptor)
   #endif
 }
 private func loggingWrite(_ descriptor: Int32, _ pointer: UnsafeRawPointer, _ count: Int) -> Int {
   #if canImport(Darwin)
   return Darwin.write(descriptor, pointer, count)
-  #else
+  #endif
+  #if !canImport(Darwin)
   return Glibc.write(descriptor, pointer, count)
   #endif
 }
@@ -80,19 +84,21 @@ public final class RuntimeLogger: @unchecked Sendable {
   public static func parseSize(_ input: String) throws -> Int64 {
     let value = input.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     let digits = value.prefix { $0.isASCII && $0.isNumber }
-    guard let amount = Int64(digits), amount > 0 else { throw RuntimeLoggingError.initializationFailed }
-    let suffix = value.dropFirst(digits.count).trimmingCharacters(in: .whitespacesAndNewlines)
-    let multiplier: Int64
-    switch suffix {
-    case "": multiplier = 1
-    case "K", "KB": multiplier = 1024
-    case "M", "MB": multiplier = 1024 * 1024
-    case "G", "GB": multiplier = 1024 * 1024 * 1024
-    default: throw RuntimeLoggingError.initializationFailed
+    if let amount = Int64(digits), amount > 0 {
+      let suffix = value.dropFirst(digits.count).trimmingCharacters(in: .whitespacesAndNewlines)
+      let multiplier: Int64
+      switch suffix {
+      case "": multiplier = 1
+      case "K", "KB": multiplier = 1024
+      case "M", "MB": multiplier = 1024 * 1024
+      case "G", "GB": multiplier = 1024 * 1024 * 1024
+      default: throw RuntimeLoggingError.initializationFailed
+      }
+      let (result, overflow) = amount.multipliedReportingOverflow(by: multiplier)
+      if overflow { throw RuntimeLoggingError.initializationFailed }
+      return result
     }
-    let (result, overflow) = amount.multipliedReportingOverflow(by: multiplier)
-    guard !overflow else { throw RuntimeLoggingError.initializationFailed }
-    return result
+    throw RuntimeLoggingError.initializationFailed
   }
 
   public init(_ options: RuntimeLoggingOptions = RuntimeLoggingOptions()) throws {
@@ -101,33 +107,54 @@ public final class RuntimeLogger: @unchecked Sendable {
       let environment = options.environment ?? Self.environment()
       let domain = environment["TEAQL_DOMAIN"].flatMap { $0.isEmpty ? nil : $0 }
       let name = options.logName ?? domain ?? (options.modelNames.count == 1 ? options.modelNames[0] : "teaql")
-      guard Self.validName(name) else { throw RuntimeLoggingError.initializationFailed }
+      if !(Self.validName(name)) { throw RuntimeLoggingError.initializationFailed }
       validated = name; self.logName = name
       let format = options.logFormat ?? environment["TEAQL_LOG_FORMAT"] ?? "json"
-      guard ["json", "human"].contains(format) else { throw RuntimeLoggingError.initializationFailed }
+      if !(["json", "human"].contains(format)) { throw RuntimeLoggingError.initializationFailed }
       self.logFormat = format
       self.maxSize = try Self.parseSize(environment["TEAQL_LOG_MAX_SIZE"] ?? "50M")
       let retention = environment["TEAQL_LOG_MAX_FILES"] ?? "7"
-      guard !retention.isEmpty, retention.utf8.allSatisfy({ (48...57).contains($0) }),
-        let files = Int(retention), files <= Int32.max else { throw RuntimeLoggingError.initializationFailed }
-      self.maxFiles = files
-      let configured = environment["TEAQL_LOG_ENDPOINT"].flatMap { $0.isEmpty ? nil : $0 } ?? "./logs/\(name).log"
-      if ["stdout", "stderr", "-"].contains(configured) {
-        self.path = nil; self.stream = configured
-      } else {
+      if retention.isEmpty { throw RuntimeLoggingError.initializationFailed }
+      if !(retention.utf8.allSatisfy({ (48...57).contains($0) })) { throw RuntimeLoggingError.initializationFailed }
+      switch Int(retention) {
+      case let files?:
+        if !(files <= Int32.max) { throw RuntimeLoggingError.initializationFailed }
+        self.maxFiles = files
+        let configured = environment["TEAQL_LOG_ENDPOINT"].flatMap { $0.isEmpty ? nil : $0 } ?? "./logs/\(name).log"
+        if ["stdout", "stderr", "-"].contains(configured) {
+          self.path = nil; self.stream = configured
+          try emit(record(.info, event: "runtime.start", message: "TeaQL runtime started", fields: [:]))
+          return
+        }
         var endpoint = configured
-        if endpoint.hasPrefix("file:") {
-          guard let uri = URL(string: endpoint), uri.isFileURL, uri.query == nil, uri.fragment == nil,
-            uri.host == nil || uri.host == "" || uri.host == "localhost", !uri.path.isEmpty else { throw RuntimeLoggingError.initializationFailed }
-          endpoint = uri.path
-        } else if endpoint.contains("://") { throw RuntimeLoggingError.initializationFailed }
+        func localEndpoint() throws -> String {
+          if endpoint.hasPrefix("file:") {
+            switch URL(string: endpoint) {
+            case let uri?:
+              if !uri.isFileURL { throw RuntimeLoggingError.initializationFailed }
+              if uri.query != nil { throw RuntimeLoggingError.initializationFailed }
+              if uri.fragment != nil { throw RuntimeLoggingError.initializationFailed }
+              if !(uri.host == nil || uri.host == "" || uri.host == "localhost") { throw RuntimeLoggingError.initializationFailed }
+              if uri.path.isEmpty { throw RuntimeLoggingError.initializationFailed }
+              endpoint = uri.path
+            default:
+              throw RuntimeLoggingError.initializationFailed
+            }
+            return endpoint
+          }
+          if endpoint.contains("://") { throw RuntimeLoggingError.initializationFailed }
+          return endpoint
+        }
+        endpoint = try localEndpoint()
         let base = options.workingDirectory ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let destination = URL(fileURLWithPath: endpoint, relativeTo: base).standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
           attributes: [.posixPermissions: 0o700])
         self.path = destination; self.stream = nil
+        try emit(record(.info, event: "runtime.start", message: "TeaQL runtime started", fields: [:]))
+      default:
+        throw RuntimeLoggingError.initializationFailed
       }
-      try emit(record(.info, event: "runtime.start", message: "TeaQL runtime started", fields: [:]))
     } catch {
       Self.failure(validated, "log_destination_unavailable")
       throw RuntimeLoggingError.initializationFailed
@@ -169,7 +196,7 @@ public final class RuntimeLogger: @unchecked Sendable {
       while offset < bytes.count {
         let count = loggingWrite(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
         if count < 0 && errno == EINTR { continue }
-        guard count > 0 else { throw RuntimeLoggingError.initializationFailed }
+        if !(count > 0) { throw RuntimeLoggingError.initializationFailed }
         offset += count
       }
     }
@@ -179,64 +206,99 @@ public final class RuntimeLogger: @unchecked Sendable {
     return try FileManager.default.contentsOfDirectory(at: path.deletingLastPathComponent(), includingPropertiesForKeys: [.isRegularFileKey])
       .compactMap { file -> (Int, URL)? in
         let name = file.lastPathComponent
-        guard name.hasPrefix(prefix) else { return nil }
+        if !(name.hasPrefix(prefix)) { return nil }
         let suffix = name.dropFirst(prefix.count)
-        guard !suffix.isEmpty, !suffix.hasPrefix("0"), suffix.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-        guard let number = Int(suffix), try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw RuntimeLoggingError.initializationFailed }
-        return (number, file)
+        if suffix.isEmpty || suffix.hasPrefix("0") || !(suffix.utf8.allSatisfy({ (48...57).contains($0) })) {
+          return nil
+        }
+        if let number = Int(suffix), try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+          return (number, file)
+        }
+        throw RuntimeLoggingError.initializationFailed
       }.sorted { $0.0 > $1.0 }
   }
   private func emit(_ record: [String: Any]) throws {
     let encoded = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes])
     let data: Data
-    if logFormat == "human" {
-      guard let shared = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else { throw RuntimeLoggingError.initializationFailed }
-      data = try Self.humanRecord(shared)
-    } else { data = encoded + Data([10]) }
-    try gate.withLock {
-      guard let path else { try Self.writeAll(stream == "stderr" ? 2 : 1, data); return }
-      let lockPath = path.path + ".lock"
-      let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
-      var ownership: Int32
-      while true {
-        ownership = loggingOpen(lockPath, O_CREAT | O_EXCL | O_WRONLY)
-        if ownership >= 0 { break }
-        guard errno == EEXIST, DispatchTime.now().uptimeNanoseconds < deadline else { throw RuntimeLoggingError.initializationFailed }
-        Thread.sleep(forTimeInterval: 0.005)
-      }
-      let result = Result<Void, Error> {
-        try checkPresentation(path) // Before retention/rotation can alter any existing file.
-        let archives = try archives(path)
-        for (number, file) in archives where number > maxFiles { try FileManager.default.removeItem(at: file) }
-        let attributes: [FileAttributeKey: Any]?
-        do { attributes = try FileManager.default.attributesOfItem(atPath: path.path) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { attributes = nil }
-        if let attributes {
-          guard attributes[.type] as? FileAttributeType == .typeRegular,
-            let size = (attributes[.size] as? NSNumber)?.int64Value, let modified = attributes[.modificationDate] as? Date else { throw RuntimeLoggingError.initializationFailed }
-          let day = Int64(floor(modified.timeIntervalSince1970 / 86400))
-          let now = Int64(floor(Date().timeIntervalSince1970 / 86400))
-          if size > 0 && (Int64(data.count) > maxSize - size || day != now) {
-            for (number, file) in archives where number <= maxFiles {
-              if number == maxFiles { try FileManager.default.removeItem(at: file) }
-              else { try FileManager.default.moveItem(at: file, to: URL(fileURLWithPath: path.path + ".\(number + 1)")) }
-            }
-            if maxFiles == 0 { try FileManager.default.removeItem(at: path) }
-            else { try FileManager.default.moveItem(at: path, to: URL(fileURLWithPath: path.path + ".1")) }
-          }
+    func presentation() throws -> Data {
+      if logFormat == "human" {
+        switch try JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
+        case let shared?:
+          return try Self.humanRecord(shared)
+        default:
+          throw RuntimeLoggingError.initializationFailed
         }
-        let descriptor = loggingOpen(path.path, O_CREAT | O_APPEND | O_WRONLY)
-        guard descriptor >= 0 else { throw RuntimeLoggingError.initializationFailed }
-        let append = Result { try Self.writeAll(descriptor, data) }
-        let closed = loggingClose(descriptor)
-        try append.get()
-        guard closed == 0 else { throw RuntimeLoggingError.initializationFailed }
       }
-      let closed = loggingClose(ownership)
-      let release = Result { try FileManager.default.removeItem(atPath: lockPath) }
-      try result.get()
-      guard closed == 0 else { throw RuntimeLoggingError.initializationFailed }
-      try release.get()
+      return encoded + Data([10])
+    }
+    data = try presentation()
+    try gate.withLock {
+      if let path {
+        let lockPath = path.path + ".lock"
+        let deadline = DispatchTime.now().uptimeNanoseconds + 30_000_000_000
+        var ownership: Int32
+        while true {
+          ownership = loggingOpen(lockPath, O_CREAT | O_EXCL | O_WRONLY)
+          if ownership >= 0 { break }
+          if errno != EEXIST || !(DispatchTime.now().uptimeNanoseconds < deadline) {
+            throw RuntimeLoggingError.initializationFailed
+          }
+          Thread.sleep(forTimeInterval: 0.005)
+        }
+        let result = Result<Void, Error> {
+          try checkPresentation(path) // Before retention/rotation can alter any existing file.
+          let archives = try archives(path)
+          for (number, file) in archives where number > maxFiles { try FileManager.default.removeItem(at: file) }
+          let attributes: [FileAttributeKey: Any]?
+          do { attributes = try FileManager.default.attributesOfItem(atPath: path.path) }
+          catch let error as CocoaError where error.code == .fileReadNoSuchFile { attributes = nil }
+          if let attributes {
+            if !(attributes[.type] as? FileAttributeType == .typeRegular) { throw RuntimeLoggingError.initializationFailed }
+            switch (attributes[.size] as? NSNumber)?.int64Value {
+            case let size?:
+              switch attributes[.modificationDate] as? Date {
+              case let modified?:
+                let day = Int64(floor(modified.timeIntervalSince1970 / 86400))
+                let now = Int64(floor(Date().timeIntervalSince1970 / 86400))
+                if size > 0 && (Int64(data.count) > maxSize - size || day != now) {
+                  for (number, file) in archives where number <= maxFiles {
+                    if number == maxFiles {
+                      try FileManager.default.removeItem(at: file)
+                      continue
+                    }
+                    try FileManager.default.moveItem(at: file, to: URL(fileURLWithPath: path.path + ".\(number + 1)"))
+                  }
+                  func rotateCurrentFile() throws {
+                    if maxFiles == 0 {
+                      try FileManager.default.removeItem(at: path)
+                      return
+                    }
+                    try FileManager.default.moveItem(at: path, to: URL(fileURLWithPath: path.path + ".1"))
+                  }
+                  try rotateCurrentFile()
+                }
+              default:
+                throw RuntimeLoggingError.initializationFailed
+              }
+            default:
+              throw RuntimeLoggingError.initializationFailed
+            }
+          }
+          let descriptor = loggingOpen(path.path, O_CREAT | O_APPEND | O_WRONLY)
+          if !(descriptor >= 0) { throw RuntimeLoggingError.initializationFailed }
+          let append = Result { try Self.writeAll(descriptor, data) }
+          let closed = loggingClose(descriptor)
+          try append.get()
+          if closed != 0 { throw RuntimeLoggingError.initializationFailed }
+        }
+        let closed = loggingClose(ownership)
+        let release = Result { try FileManager.default.removeItem(atPath: lockPath) }
+        try result.get()
+        if closed != 0 { throw RuntimeLoggingError.initializationFailed }
+        try release.get()
+        return
+      }
+      try Self.writeAll(stream == "stderr" ? 2 : 1, data); return
     }
   }
 
@@ -244,27 +306,38 @@ public final class RuntimeLogger: @unchecked Sendable {
   private static func humanText(_ value: String, escapeBackslash: Bool) -> String {
     var output = ""
     for scalar in value.unicodeScalars {
-      if escapeBackslash && scalar.value == 92 { output += "\\\\" }
-      else if scalar.value < 32 || (127...159).contains(scalar.value) || scalar.value == 0x2028 || scalar.value == 0x2029 {
+      if escapeBackslash && scalar.value == 92 {
+        output += "\\\\"
+        continue
+      }
+      if scalar.value < 32 || (127...159).contains(scalar.value) || scalar.value == 0x2028 || scalar.value == 0x2029 {
         output += String(format: "\\u%04x", scalar.value)
-      } else { output.unicodeScalars.append(scalar) }
+        continue
+      }
+      output.unicodeScalars.append(scalar)
     }
     return output
   }
   private static func humanRecord(_ record: [String: Any]) throws -> Data {
     func text(_ key: String) throws -> String {
-      guard let value = record[key] as? String else { throw RuntimeLoggingError.initializationFailed }
-      return humanText(value, escapeBackslash: true)
+      if let value = record[key] as? String {
+        return humanText(value, escapeBackslash: true)
+      }
+      throw RuntimeLoggingError.initializationFailed
     }
     var output = try "\(text("timestamp")) [TeaQL][\(text("log_name"))][\(text("level"))] \(text("event")) runtime=\(text("runtime"))\n  \(text("message"))\n"
     for key in record.keys.sorted() where !eventFields.contains(key) {
       if key == "sql", let sql = record[key] as? String {
         output += "  sql:\n"
         for line in sql.components(separatedBy: "\n") { output += "    " + humanText(line, escapeBackslash: true) + "\n" }
-      } else {
-        let data = try JSONSerialization.data(withJSONObject: record[key]!, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes])
-        guard let value = String(data: data, encoding: .utf8) else { throw RuntimeLoggingError.initializationFailed }
+        continue
+      }
+      let data = try JSONSerialization.data(withJSONObject: record[key]!, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes])
+      switch String(data: data, encoding: .utf8) {
+      case let value?:
         output += "  " + humanText(key, escapeBackslash: true) + "=" + humanText(value, escapeBackslash: false) + "\n"
+      default:
+        throw RuntimeLoggingError.initializationFailed
       }
     }
     return Data(output.utf8)
@@ -273,22 +346,29 @@ public final class RuntimeLogger: @unchecked Sendable {
     let attributes: [FileAttributeKey: Any]
     do { attributes = try FileManager.default.attributesOfItem(atPath: path.path) }
     catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
-    guard attributes[.type] as? FileAttributeType == .typeRegular,
-      let size = (attributes[.size] as? NSNumber)?.int64Value else { throw RuntimeLoggingError.initializationFailed }
-    if size == 0 { return }
-    let input = try FileHandle(forReadingFrom: path)
-    defer { try? input.close() }
-    var bytes = Data()
-    while true {
-      guard let chunk = try input.read(upToCount: 4096), !chunk.isEmpty else { throw RuntimeLoggingError.initializationFailed }
-      if let newline = chunk.firstIndex(of: 10) { bytes.append(chunk.prefix(upTo: newline)); break }
-      bytes.append(chunk)
+    if attributes[.type] as? FileAttributeType == .typeRegular,
+      let size = (attributes[.size] as? NSNumber)?.int64Value {
+      if size == 0 { return }
+      let input = try FileHandle(forReadingFrom: path)
+      defer { try? input.close() }
+      var bytes = Data()
+      while true {
+        if let chunk = try input.read(upToCount: 4096), !chunk.isEmpty {
+          if let newline = chunk.firstIndex(of: 10) { bytes.append(chunk.prefix(upTo: newline)); break }
+          bytes.append(chunk)
+          continue
+        }
+        throw RuntimeLoggingError.initializationFailed
+      }
+      if let first = String(data: bytes, encoding: .utf8) {
+        if logFormat == "human", first.range(of: #"^\d{4}-\d\d-\d\dT\S+(?:Z|\+00:00) \[TeaQL\]\[.*\]\[(?:INFO|WARN|ERROR)\] .+ runtime=\S+$"#, options: .regularExpression) != nil { return }
+        if logFormat == "json", let record = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+          Self.eventFields.allSatisfy({ record[$0] is String }), let level = record["level"] as? String,
+          ["INFO", "WARN", "ERROR"].contains(level) { return }
+        throw RuntimeLoggingError.initializationFailed
+      }
+      throw RuntimeLoggingError.initializationFailed
     }
-    guard let first = String(data: bytes, encoding: .utf8) else { throw RuntimeLoggingError.initializationFailed }
-    if logFormat == "human", first.range(of: #"^\d{4}-\d\d-\d\dT\S+(?:Z|\+00:00) \[TeaQL\]\[.*\]\[(?:INFO|WARN|ERROR)\] .+ runtime=\S+$"#, options: .regularExpression) != nil { return }
-    if logFormat == "json", let record = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-      Self.eventFields.allSatisfy({ record[$0] is String }), let level = record["level"] as? String,
-      ["INFO", "WARN", "ERROR"].contains(level) { return }
     throw RuntimeLoggingError.initializationFailed
   }
 

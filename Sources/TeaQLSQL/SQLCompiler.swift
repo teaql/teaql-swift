@@ -64,7 +64,7 @@ public struct SQLiteCompiler: Sendable {
       }.joined(separator: ", "))
     }
     if let partitionBy = query.partitionBy, let limit = query.limit {
-      guard query.aggregates.isEmpty, query.groupBy.isEmpty else {
+      if !query.aggregates.isEmpty || !query.groupBy.isEmpty {
         throw TeaQLError.unsupportedQueryCapability(
           "Per-parent relation limits cannot be combined with aggregate/group queries")
       }
@@ -98,11 +98,14 @@ public struct SQLiteCompiler: Sendable {
     // Captured ancestry is package-private execution state, never a wire flag.
     // A nested population has no default page; an explicit business limit stays.
     let nested = query.requestScope?.parent != nil
-    if let effectiveLimit = query.limit ?? (nested ? nil : query.hardLimit) {
+    switch query.limit ?? (nested ? nil : query.hardLimit) {
+    case let effectiveLimit?:
       sql += " LIMIT ?"
       parameters.append(.int(Int64(effectiveLimit)))
-    } else if query.offset > 0 {
-      sql += " LIMIT -1" // SQLite requires LIMIT for an explicit unbounded OFFSET.
+    default:
+      if query.offset > 0 {
+        sql += " LIMIT -1" // SQLite requires LIMIT for an explicit unbounded OFFSET.
+      }
     }
     if query.offset > 0 {
       sql += " OFFSET ?"
@@ -141,14 +144,16 @@ public struct SQLiteCompiler: Sendable {
   }
 
   private func projection(_ query: SelectQuery) throws -> String {
-    guard (query.groupByAliases ?? [:]).keys.allSatisfy(query.groupBy.contains) else {
+    if !((query.groupByAliases ?? [:]).keys.allSatisfy(query.groupBy.contains)) {
       throw TeaQLError.execution("A group result alias must refer to a selected group field")
     }
     if !query.aggregates.isEmpty || !query.groupBy.isEmpty {
       var aliases = Set<String>()
       func checkedAlias(_ alias: String) throws -> String {
-        guard isSafeAlias(alias) else { throw TeaQLError.execution("Invalid aggregate alias: \(alias)") }
-        guard aliases.insert(alias).inserted else { throw TeaQLError.execution("Duplicate aggregate result alias: \(alias)") }
+        if !(isSafeAlias(alias)) { throw TeaQLError.execution("Invalid aggregate alias: \(alias)") }
+        if !(aliases.insert(alias).inserted) {
+          throw TeaQLError.execution("Duplicate aggregate result alias: \(alias)")
+        }
         return quote(alias)
       }
       var items = try query.groupBy.map { field in
@@ -158,9 +163,10 @@ public struct SQLiteCompiler: Sendable {
       for aggregate in query.aggregates {
         let alias = try checkedAlias(aggregate.alias)
         let expression: String
-        if aggregate.function == .count && aggregate.field == "*" {
-          expression = "COUNT(*)"
-        } else {
+        func aggregateExpression() throws -> String {
+          if aggregate.function == .count && aggregate.field == "*" {
+            return "COUNT(*)"
+          }
           let property = try requireProperty(aggregate.field, in: query.entity)
           if property.type == .decimal && aggregate.function == .avg {
             throw TeaQLError.unsupportedQueryCapability(
@@ -168,11 +174,12 @@ public struct SQLiteCompiler: Sendable {
           }
           let function = property.type == .decimal && aggregate.function == .sum
             ? "teaql_decimal_sum" : aggregate.function.rawValue.uppercased()
-          expression = "\(function)(\(quote(property.column)))"
+          return "\(function)(\(quote(property.column)))"
         }
+        expression = try aggregateExpression()
         items.append("\(expression) AS \(alias)")
       }
-      guard !items.isEmpty else { throw TeaQLError.execution("Aggregate query has no result columns") }
+      if items.isEmpty { throw TeaQLError.execution("Aggregate query has no result columns") }
       return items.joined(separator: ", ")
     }
     let selected = query.projection.isEmpty ? query.entity.properties.map(\.name) : query.projection
@@ -183,8 +190,9 @@ public struct SQLiteCompiler: Sendable {
   private func isSafeAlias(_ value: String) -> Bool {
     // quote(_:) escapes arbitrary identifier data. Reject empty/NUL and aliases
     // already wrapped in identifier quotes rather than treating them as SQL.
-    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-      !value.contains("\0") else { return false }
+    if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || value.contains("\0") {
+      return false
+    }
     return ![("\"", "\""), ("`", "`"), ("[", "]")].contains {
       value.hasPrefix($0.0) && value.hasSuffix($0.1)
     }
@@ -253,12 +261,12 @@ public struct SQLiteCompiler: Sendable {
       parameters.append(.string(value))
       return "SOUNDEX(\(quote(try requireProperty(field, in: entity).column))) = SOUNDEX(?)"
     case .inList(let field, let values):
-      guard !values.isEmpty else { return "0 = 1" }
+      if values.isEmpty { return "0 = 1" }
       parameters.append(contentsOf: values)
       return
         "\(quote(try requireProperty(field, in: entity).column)) IN (\(Array(repeating: "?", count: values.count).joined(separator: ", ")))"
     case .notInList(let field, let values):
-      guard !values.isEmpty else { return "1 = 1" }
+      if values.isEmpty { return "1 = 1" }
       parameters.append(contentsOf: values)
       return
         "\(quote(try requireProperty(field, in: entity).column)) NOT IN (\(Array(repeating: "?", count: values.count).joined(separator: ", ")))"
@@ -316,10 +324,10 @@ public struct SQLiteCompiler: Sendable {
   private func requireProperty(_ name: String, in entity: EntityDescriptor) throws
     -> PropertyDescriptor
   {
-    guard let property = entity.property(named: name) else {
-      throw TeaQLError.unknownProperty(entity: entity.name, property: name)
+    if let property = entity.property(named: name) {
+      return property
     }
-    return property
+    throw TeaQLError.unknownProperty(entity: entity.name, property: name)
   }
 
   private func quote(_ identifier: String) -> String {

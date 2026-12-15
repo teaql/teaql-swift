@@ -18,16 +18,24 @@ public struct TelemetryStartupConfiguration: Sendable, Equatable {
     if flag.isEmpty || flag == "false" { return Self() }
     if flag != "true" { return Self(errorCode: "invalid-enable") }
     let service = environment[serviceVariable, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
-    guard service.range(of: #"\A[a-zA-Z0-9_.-]{1,120}\z"#, options: .regularExpression) != nil else { return Self(errorCode: "invalid-service") }
+    if !(service.range(of: #"\A[a-zA-Z0-9_.-]{1,120}\z"#, options: .regularExpression) != nil) {
+      return Self(errorCode: "invalid-service")
+    }
     let endpoint = environment[endpointVariable, default: ""]
-    guard !endpoint.contains("?"), !endpoint.contains("#"), !endpoint.contains("@"),
+    if !endpoint.contains("?"),
+      !endpoint.contains("#"),
+      !endpoint.contains("@"),
       !endpoint.contains(where: { $0.isWhitespace }),
       let components = URLComponents(string: endpoint),
       components.scheme == "http" || components.scheme == "https",
-      let host = components.host, !host.isEmpty,
-      components.user == nil, components.password == nil, components.url != nil
-    else { return Self(errorCode: "invalid-endpoint") }
-    return Self(enabled: true, serviceName: service, endpoint: endpoint.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression))
+      let host = components.host,
+      !host.isEmpty,
+      components.user == nil,
+      components.password == nil,
+      components.url != nil {
+      return Self(enabled: true, serviceName: service, endpoint: endpoint.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression))
+    }
+    return Self(errorCode: "invalid-endpoint")
   }
   public var message: String {
     if !errorCode.isEmpty { return "TeaQL telemetry: disabled; configuration=\(errorCode). \(Self.hints)" }
@@ -79,9 +87,16 @@ public enum RuntimeTelemetryStartup {
       }
       let result = abandoned ? nil : pipeline
       let message: String
-      if abandoned { message = "TeaQL telemetry: initialization timed out; business continues without export." }
-      else if result == nil { message = "TeaQL telemetry: initialization failed; business continues without export." }
-      else { message = "TeaQL telemetry: enabled; full recording, traces, metrics, logs and masked SQL." }
+      func startupMessage() -> String {
+        if abandoned {
+          return "TeaQL telemetry: initialization timed out; business continues without export."
+        }
+        if result == nil {
+          return "TeaQL telemetry: initialization failed; business continues without export."
+        }
+        return "TeaQL telemetry: enabled; full recording, traces, metrics, logs and masked SQL."
+      }
+      message = startupMessage()
       let shouldAnnounce = !announced
       announced = true
       condition.unlock()
@@ -98,22 +113,22 @@ public enum RuntimeTelemetryStartup {
     let config = TelemetryStartupConfiguration.read(environment)
     let initialization: Initialization? = state.lock.withLock {
       if state.announced.insert(config.message).inserted { notice(config.message) }
-      guard config.enabled else { return nil }
+      if !config.enabled { return nil }
       let key = config.serviceName + "\u{0}" + config.endpoint
       if let initialization = state.pipelines[key], initialization.reusable {
         return initialization
       }
-      guard let factory = state.factory else {
-        let message = "TeaQL telemetry: standard module unavailable; register TeaQLStandardTelemetry at application assembly. " + TelemetryStartupConfiguration.hints
-        if state.announced.insert(message).inserted { notice(message) }
-        return nil
+      if let factory = state.factory {
+        let initialization = Initialization()
+        state.pipelines[key] = initialization
+        DispatchQueue.global().async {
+          initialization.complete(try? factory(config))
+        }
+        return initialization
       }
-      let initialization = Initialization()
-      state.pipelines[key] = initialization
-      DispatchQueue.global().async {
-        initialization.complete(try? factory(config))
-      }
-      return initialization
+      let message = "TeaQL telemetry: standard module unavailable; register TeaQLStandardTelemetry at application assembly. " + TelemetryStartupConfiguration.hints
+      if state.announced.insert(message).inserted { notice(message) }
+      return nil
     }
     return initialization?.awaitResult() ?? NoopRuntimeTelemetry()
   }

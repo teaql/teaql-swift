@@ -82,12 +82,14 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
   }
 
   private static func validate(_ configuration: TelemetryStartupConfiguration) throws {
-    guard configuration.enabled,
-      TelemetryStartupConfiguration.read([
-        TelemetryStartupConfiguration.enabledVariable: "true",
-        TelemetryStartupConfiguration.serviceVariable: configuration.serviceName,
-        TelemetryStartupConfiguration.endpointVariable: configuration.endpoint,
-      ]) == configuration else { throw ConfigurationError.invalid }
+    if !configuration.enabled ||
+      !(TelemetryStartupConfiguration.read([
+            TelemetryStartupConfiguration.enabledVariable: "true",
+            TelemetryStartupConfiguration.serviceVariable: configuration.serviceName,
+            TelemetryStartupConfiguration.endpointVariable: configuration.endpoint,
+          ]) == configuration) {
+      throw ConfigurationError.invalid
+    }
   }
 
   // Internal exporter seam validates the production ownership and processing
@@ -123,9 +125,12 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
 
   private func begin(_ operation: RuntimeOperation) -> any Span {
     let builder = tracer.spanBuilder(spanName: "teaql.\(operation.family)")
-    if let parent = OwnedContext.parent?.context ?? OpenTelemetry.instance.contextProvider.activeSpan?.context {
+    switch OwnedContext.parent?.context ?? OpenTelemetry.instance.contextProvider.activeSpan?.context {
+    case let parent?:
       builder.setParent(parent)
-    } else { builder.setNoParent() }
+    default:
+      builder.setNoParent()
+    }
     for (key, value) in operation.attributes { builder.setAttribute(key: key, value: attribute(value)) }
     return builder.startSpan()
   }
@@ -193,11 +198,14 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
       .setBody(.string("TeaQL runtime operation completed")).setAttributes(values).emit()
   }
   public func inject(_ carrier: inout [String: String]) {
-    guard let parent = OwnedContext.parent?.context else { return }
-    W3CTraceContextPropagator().inject(spanContext: parent, carrier: &carrier, setter: CarrierSetter())
+    if let parent = OwnedContext.parent?.context {
+      W3CTraceContextPropagator().inject(spanContext: parent, carrier: &carrier, setter: CarrierSetter())
+      return
+    }
+    return
   }
   package func beginSQL(operation: String, entity: String) -> (any SQLTelemetryObservation)? {
-    guard !isShutdown else { return nil }
+    if isShutdown { return nil }
     let operation = RuntimeOperation(family: "provider", name: "sqlite.\(operation)",
       attributes: ["teaql.provider.kind": .string("sqlite"),
         "teaql.provider.execution": .string("statement"), "teaql.entity.type": .string(entity)])
@@ -209,32 +217,33 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
   }
 
   public func recordSQL(_ metadata: SQLExecutionMetadata) {
-    guard !isShutdown, metadata.isSafeProjection else { return }
-    guard let identity = metadata.telemetryCorrelation, identity.owner == owner else {
-      RuntimeTelemetryStartup.notice("TeaQL telemetry: SQL execution correlation unavailable; no span identity invented.")
+    if isShutdown || !metadata.isSafeProjection { return }
+    if let identity = metadata.telemetryCorrelation, identity.owner == owner {
+      let traceID = TraceId(fromHexString: identity.traceID), spanID = SpanId(fromHexString: identity.spanID)
+      if !traceID.isValid || !spanID.isValid { return }
+      let context = SpanContext.create(traceId: traceID, spanId: spanID,
+        traceFlags: TraceFlags(fromByte: 1), traceState: TraceState())
+      var values: [String: AttributeValue] = [
+        "teaql.sql.debug": .string(metadata.debugSQL),
+        "teaql.sql.log_mode": .string("masked"),
+        "teaql.sql.operation": .string(metadata.operation.rawValue),
+        "teaql.sql.elapsed_us": .int(Int(clamping: metadata.elapsedMicros)),
+        "teaql.sql.outcome": .string(metadata.executionOutcome ?? "unknown"),
+        "teaql.intent.comment": .string(metadata.comment ?? metadata.auditReason ?? ""),
+        "teaql.intent.purpose": .string(metadata.purpose ?? ""),
+        "teaql.intent.audit_reason": .string(metadata.auditReason ?? ""),
+        "teaql.trace_chain": .string(traceJSON(metadata.traceChain)),
+        "teaql.trace_path": .string(traceJSON(metadata.tracePath)),
+        "teaql.mutation_lineage": .string(traceJSON(metadata.mutationLineage)),
+      ]
+      if let count = metadata.resultCount { values["teaql.sql.result_count"] = .int(count) }
+      if let count = metadata.affectedRows { values["teaql.sql.affected_rows"] = .int(count) }
+      logger.logRecordBuilder().setSpanContext(context).setSeverity(.info)
+        .setBody(.string("TeaQL SQL execution")).setAttributes(values).emit()
       return
     }
-    let traceID = TraceId(fromHexString: identity.traceID), spanID = SpanId(fromHexString: identity.spanID)
-    guard traceID.isValid, spanID.isValid else { return }
-    let context = SpanContext.create(traceId: traceID, spanId: spanID,
-      traceFlags: TraceFlags(fromByte: 1), traceState: TraceState())
-    var values: [String: AttributeValue] = [
-      "teaql.sql.debug": .string(metadata.debugSQL),
-      "teaql.sql.log_mode": .string("masked"),
-      "teaql.sql.operation": .string(metadata.operation.rawValue),
-      "teaql.sql.elapsed_us": .int(Int(clamping: metadata.elapsedMicros)),
-      "teaql.sql.outcome": .string(metadata.executionOutcome ?? "unknown"),
-      "teaql.intent.comment": .string(metadata.comment ?? metadata.auditReason ?? ""),
-      "teaql.intent.purpose": .string(metadata.purpose ?? ""),
-      "teaql.intent.audit_reason": .string(metadata.auditReason ?? ""),
-      "teaql.trace_chain": .string(traceJSON(metadata.traceChain)),
-      "teaql.trace_path": .string(traceJSON(metadata.tracePath)),
-      "teaql.mutation_lineage": .string(traceJSON(metadata.mutationLineage)),
-    ]
-    if let count = metadata.resultCount { values["teaql.sql.result_count"] = .int(count) }
-    if let count = metadata.affectedRows { values["teaql.sql.affected_rows"] = .int(count) }
-    logger.logRecordBuilder().setSpanContext(context).setSeverity(.info)
-      .setBody(.string("TeaQL SQL execution")).setAttributes(values).emit()
+    RuntimeTelemetryStartup.notice("TeaQL telemetry: SQL execution correlation unavailable; no span identity invented.")
+    return
   }
   public func flush() async { await lifecycle(close: false) }
   public func shutdown() async { await lifecycle(close: true) }
@@ -247,11 +256,17 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
       let group = DispatchGroup(), deadline = DispatchTime.now() + 6
       for _ in 0..<3 { group.enter() }
       lifecycleWorkers += 3
-      if close { closed = true; shutdownGroup = group; shutdownDeadline = deadline }
-      else { acceptedFlushes.enter() }
+      func registerWorkers() {
+        if close {
+          closed = true; shutdownGroup = group; shutdownDeadline = deadline
+          return
+        }
+        acceptedFlushes.enter()
+      }
+      registerWorkers()
       return (group, true, deadline)
     }
-    guard launch.owner else { await awaitLifecycle(launch.group, deadline: launch.deadline); return }
+    if !launch.owner { await awaitLifecycle(launch.group, deadline: launch.deadline); return }
     let group = launch.group
     if !close { group.notify(queue: .global()) { [self] in acceptedFlushes.leave() } }
     if close { spanProcessor.admission.close(); logProcessor.admission.close() }
@@ -286,33 +301,52 @@ public final class StandardTelemetry: RuntimeTelemetry, StandardTelemetryLifecyc
         switch signal {
         case 0:
           defer { if close { drain.leave() } }
-          if close { traces.shutdown() }
-          else if !spanProcessor.admission.wait(prefix: spanPrefix, timeout: 5.8) {
-            RuntimeTelemetryStartup.notice("TeaQL telemetry: traces flush prefix incomplete; business outcome unchanged.")
-          }
-        case 1:
-          if close {
-            if drain.wait(timeout: drainDeadline) == .timedOut
-              || acceptedFlushes.wait(timeout: drainDeadline) == .timedOut {
-              RuntimeTelemetryStartup.notice("TeaQL telemetry: drain before final metrics incomplete; business outcome unchanged.")
+          func finishTraces() {
+            if close {
+              traces.shutdown()
+              return
             }
-            _ = metrics.forceFlush()
-            _ = metrics.shutdown()
-          } else if !isShutdown { _ = metrics.forceFlush() }
+            if !spanProcessor.admission.wait(prefix: spanPrefix, timeout: 5.8) {
+              RuntimeTelemetryStartup.notice("TeaQL telemetry: traces flush prefix incomplete; business outcome unchanged.")
+            }
+          }
+          finishTraces()
+        case 1:
+          func finishMetrics() {
+            if close {
+              if drain.wait(timeout: drainDeadline) == .timedOut
+                || acceptedFlushes.wait(timeout: drainDeadline) == .timedOut {
+                RuntimeTelemetryStartup.notice("TeaQL telemetry: drain before final metrics incomplete; business outcome unchanged.")
+              }
+              _ = metrics.forceFlush()
+              _ = metrics.shutdown()
+              return
+            }
+            if !isShutdown { _ = metrics.forceFlush() }
+          }
+          finishMetrics()
         default:
           defer { if close { drain.leave() } }
-          if close { _ = logProcessor.shutdown() }
-          else if !logProcessor.admission.wait(prefix: logPrefix, timeout: 5.8) {
-            RuntimeTelemetryStartup.notice("TeaQL telemetry: logs flush prefix incomplete; business outcome unchanged.")
+          func finishLogs() {
+            if close {
+              _ = logProcessor.shutdown()
+              return
+            }
+            if !logProcessor.admission.wait(prefix: logPrefix, timeout: 5.8) {
+              RuntimeTelemetryStartup.notice("TeaQL telemetry: logs flush prefix incomplete; business outcome unchanged.")
+            }
           }
+          finishLogs()
         }
       }
     }
     await awaitLifecycle(group, deadline: launch.deadline)
     cancelMetric.cancel()
     if !close, let closing = lock.withLock({ () -> (DispatchGroup, DispatchTime)? in
-      guard let shutdownGroup, let shutdownDeadline else { return nil }
-      return (shutdownGroup, shutdownDeadline)
+      if let shutdownGroup, let shutdownDeadline {
+        return (shutdownGroup, shutdownDeadline)
+      }
+      return nil
     }) {
       await awaitLifecycle(closing.0, deadline: closing.1)
     }
@@ -345,7 +379,7 @@ private final class ExecutionObservation: SQLTelemetryObservation, @unchecked Se
   }
   func finish(success: Bool) {
     let first = lock.withLock { if ended { return false }; ended = true; return true }
-    guard first else { return }
+    if !first { return }
     complete(span, started, success)
     span.end()
   }
@@ -356,9 +390,11 @@ private func traceJSON(_ nodes: [TraceNode]) -> String {
   let fields = nodes.map { ["entity": $0.entity, "comment": $0.comment,
     "purpose": $0.purpose, "kind": $0.kind, "name": $0.name, "level": String($0.level),
     "detail": $0.comment.isEmpty ? $0.name : $0.comment] }
-  guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
-    let text = String(data: data, encoding: .utf8) else { return "[]" }
-  return text
+  if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+    let text = String(data: data, encoding: .utf8) {
+    return text
+  }
+  return "[]"
 }
 
 private struct CarrierSetter: Setter {

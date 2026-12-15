@@ -42,14 +42,20 @@ package final class UserContextTransactionScope: @unchecked Sendable {
 
   package func requireAccess() throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended") }
+      if !active {
+        throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended")
+      }
     }
   }
 
   package func requireWritable() throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended") }
-      guard firstFailure == nil else { throw TeaQLError.execution("TRANSACTION_ROLLBACK_ONLY: a previous save failed") }
+      if !active {
+        throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended")
+      }
+      if firstFailure != nil {
+        throw TeaQLError.execution("TRANSACTION_ROLLBACK_ONLY: a previous save failed")
+      }
     }
   }
 
@@ -66,8 +72,11 @@ package final class UserContextTransactionScope: @unchecked Sendable {
 
   package func bufferAudit(_ event: AuditEvent) { lock.withLock { events.append(event) } }
   package func track(_ ledger: EntityRoot?) {
-    guard let ledger else { return }
-    lock.withLock { ledgers[ObjectIdentifier(ledger)] = ledger }
+    if let ledger {
+      lock.withLock { ledgers[ObjectIdentifier(ledger)] = ledger }
+      return
+    }
+    return
   }
   package func closeAccess() { lock.withLock { active = false } }
 

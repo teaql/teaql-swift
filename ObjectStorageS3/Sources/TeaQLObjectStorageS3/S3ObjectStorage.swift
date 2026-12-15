@@ -8,10 +8,15 @@ private func storageError(_ error: Error) -> StorageError {
   if let http = error as? HTTPClientError,
     [HTTPClientError.readTimeout, .writeTimeout, .connectTimeout, .deadlineExceeded, .getConnectionFromPoolTimeout, .tlsHandshakeTimeout].contains(http) { return StorageError(.timeout) }
   var status: UInt?
-  if let aws = error as? any AWSErrorType {
+  switch error {
+  case let aws as any AWSErrorType:
     if aws.errorCode == "NoSuchBucket" { return StorageError(.unavailable) }
     status = aws.context?.responseCode.code
-  } else if let raw = error as? AWSRawError { status = raw.context.responseCode.code }
+  case let raw as AWSRawError:
+    status = raw.context.responseCode.code
+  default:
+    break
+  }
   switch status {
   case 401, 403: return StorageError(.accessDenied)
   case 404: return StorageError(.notFound)
@@ -49,8 +54,10 @@ private final class SotoIteratorBox: @unchecked Sendable {
   var iterator: AWSHTTPBody.AsyncIterator
   init(_ body: AWSHTTPBody) { iterator = body.makeAsyncIterator() }
   func next() async throws -> Data? {
-    guard let bytes = try await iterator.next() else { return nil }
-    return Data(bytes.readableBytesView)
+    if let bytes = try await iterator.next() {
+      return Data(bytes.readableBytesView)
+    }
+    return nil
   }
 }
 private actor S3BodyReader: ObjectByteReader {
@@ -61,18 +68,22 @@ private actor S3BodyReader: ObjectByteReader {
   var reading = false, closed = false
   init(_ body: AWSHTTPBody) { box = SotoIteratorBox(body) }
   func read(upToCount count: Int) async throws -> Data {
-    guard !closed, !reading, count >= 0 else { throw StorageError(.io) }
+    if closed || reading || !(count >= 0) { throw StorageError(.io) }
     if count == 0 { return Data() }
     reading = true; defer { reading = false }
     if offset == pending.count {
       pending = Data(); offset = 0
-      guard let box else { return Data() }
-      let next = Task { try await box.next() }; task = next
-      do { pending = try await next.value ?? Data() }
-      catch { task = nil; self.box = nil; throw StorageError(.io) }
-      task = nil
-      guard !closed else { throw StorageError(.io) }
-      if pending.isEmpty { self.box = nil; return Data() }
+      switch box {
+      case let box?:
+        let next = Task { try await box.next() }; task = next
+        do { pending = try await next.value ?? Data() }
+        catch { task = nil; self.box = nil; throw StorageError(.io) }
+        task = nil
+        if closed { throw StorageError(.io) }
+        if pending.isEmpty { self.box = nil; return Data() }
+      default:
+        return Data()
+      }
     }
     let amount = min(count, pending.count - offset)
     defer { offset += amount }
@@ -87,7 +98,9 @@ public struct S3ObjectStorage: ObjectStorageProvider, CustomStringConvertible, C
   private let service: S3
   private let bucket: String
   public init(service: S3, bucket: String) throws {
-    guard !bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw StorageError(.invalidInput) }
+    if bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      throw StorageError(.invalidInput)
+    }
     self.service = service; self.bucket = bucket
   }
   public var description: String { "S3ObjectStorage[configuration=masked]" }
@@ -98,7 +111,9 @@ public struct S3ObjectStorage: ObjectStorageProvider, CustomStringConvertible, C
     do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
     catch { throw StorageError(.io) }
     defer { try? FileManager.default.removeItem(at: directory) }
-    guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw StorageError(.io) }
+    if !(FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])) {
+      throw StorageError(.io)
+    }
     do {
       let handle = try FileHandle(forWritingTo: file)
       do {
@@ -107,24 +122,28 @@ public struct S3ObjectStorage: ObjectStorageProvider, CustomStringConvertible, C
           try Task.checkCancellation()
           let bytes = try await content.read(upToCount: 65536)
           if bytes.isEmpty { break }
-          guard bytes.count <= 65536 else { throw StorageError(.invalidInput) }
+          if !(bytes.count <= 65536) { throw StorageError(.invalidInput) }
           total += Int64(bytes.count)
-          guard total <= options.size else { throw StorageError(.invalidInput) }
+          if !(total <= options.size) { throw StorageError(.invalidInput) }
           try handle.write(contentsOf: bytes)
         }
         try handle.close()
-        guard total == options.size else { throw StorageError(.invalidInput) }
+        if total != options.size { throw StorageError(.invalidInput) }
       } catch { try? handle.close(); if error is CancellationError { throw CancellationError() }; if let error = error as? StorageError { throw error }; throw StorageError(.io) }
       let body = AWSHTTPBody(asyncSequence: FileChunks(url: file), length: Int(options.size))
       let response = try await service.putObject(.init(body: body, bucket: bucket, contentLength: options.size, contentType: options.contentType, ifNoneMatch: options.mode == .createOnly ? "*" : nil, key: key.value, metadata: options.metadata))
-      guard let etag = response.eTag, !etag.isEmpty else { throw StorageError(.unavailable) }
-      return try ObjectMetadata(key: key, size: options.size, contentType: options.contentType, etag: etag, customMetadata: options.metadata)
+      if let etag = response.eTag, !etag.isEmpty {
+        return try ObjectMetadata(key: key, size: options.size, contentType: options.contentType, etag: etag, customMetadata: options.metadata)
+      }
+      throw StorageError(.unavailable)
     } catch is CancellationError { throw CancellationError() }
     catch { throw storageError(error) }
   }
   private func metadata(_ key: ObjectKey, size: Int64?, type: String?, etag: String?, modified: Date?, values: [String: String]?) throws -> ObjectMetadata {
-    guard let size, let etag, !etag.isEmpty else { throw StorageError(.unavailable) }
-    return try ObjectMetadata(key: key, size: size, contentType: type, etag: etag, lastModified: modified, customMetadata: values ?? [:])
+    if let size, let etag, !etag.isEmpty {
+      return try ObjectMetadata(key: key, size: size, contentType: type, etag: etag, lastModified: modified, customMetadata: values ?? [:])
+    }
+    throw StorageError(.unavailable)
   }
   public func get(_ invocation: StorageInvocation, key: ObjectKey) async throws -> ObjectContent {
     do {
@@ -154,20 +173,33 @@ public struct S3ObjectStorage: ObjectStorageProvider, CustomStringConvertible, C
     try Task.checkCancellation()
     var components = URLComponents(string: service.config.endpoint)
     let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-    guard let bucketPath = bucket.addingPercentEncoding(withAllowedCharacters: allowed),
-      let keyPath = key.value.addingPercentEncoding(withAllowedCharacters: allowed.union(CharacterSet(charactersIn: "/"))), components != nil else { throw StorageError(.invalidInput) }
-    components!.percentEncodedPath += "/" + bucketPath + "/" + keyPath
-    if let disposition = options.contentDisposition { components!.queryItems = [URLQueryItem(name: "response-content-disposition", value: disposition)] }
-    guard let url = components!.url else { throw StorageError(.invalidInput) }
-    do {
-      let signed = try await service.signURL(url: url, httpMethod: .GET, expires: .seconds(Int64(options.seconds)))
-      let query = URLComponents(url: signed, resolvingAgainstBaseURL: false)?.queryItems ?? []
-      let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-      guard let timestamp = query.first(where: { $0.name == "X-Amz-Date" })?.value, let started = formatter.date(from: timestamp),
-        let value = query.first(where: { $0.name == "X-Amz-Expires" })?.value, let seconds = Int(value), seconds > 0, seconds <= options.seconds else { throw StorageError(.unavailable) }
-      guard query.first(where: { $0.name == "X-Amz-SignedHeaders" })?.value == "host" else { throw StorageError(.unsupported) }
-      return ObjectReadUrl(url: signed, expiresAt: started.addingTimeInterval(TimeInterval(seconds)))
+    if let bucketPath = bucket.addingPercentEncoding(withAllowedCharacters: allowed),
+      let keyPath = key.value.addingPercentEncoding(withAllowedCharacters: allowed.union(CharacterSet(charactersIn: "/"))),
+      components != nil {
+      components!.percentEncodedPath += "/" + bucketPath + "/" + keyPath
+      if let disposition = options.contentDisposition { components!.queryItems = [URLQueryItem(name: "response-content-disposition", value: disposition)] }
+      if let url = components!.url {
+        do {
+          let signed = try await service.signURL(url: url, httpMethod: .GET, expires: .seconds(Int64(options.seconds)))
+          let query = URLComponents(url: signed, resolvingAgainstBaseURL: false)?.queryItems ?? []
+          let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+          if let timestamp = query.first(where: { $0.name == "X-Amz-Date" })?.value,
+            let started = formatter.date(from: timestamp),
+            let value = query.first(where: { $0.name == "X-Amz-Expires" })?.value,
+            let seconds = Int(value),
+            seconds > 0,
+            seconds <= options.seconds {
+            if !(query.first(where: { $0.name == "X-Amz-SignedHeaders" })?.value == "host") {
+              throw StorageError(.unsupported)
+            }
+            return ObjectReadUrl(url: signed, expiresAt: started.addingTimeInterval(TimeInterval(seconds)))
+          }
+          throw StorageError(.unavailable)
+        }
+        catch { throw storageError(error) }
+      }
+      throw StorageError(.invalidInput)
     }
-    catch { throw storageError(error) }
+    throw StorageError(.invalidInput)
   }
 }

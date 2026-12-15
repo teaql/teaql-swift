@@ -79,7 +79,7 @@ public struct SmartList<Element: Sendable>: Sendable, RandomAccessCollection {
 
   @discardableResult
   public mutating func set(_ index: Int, _ value: Element) -> Bool {
-    guard data.indices.contains(index) else { return false }
+    if !(data.indices.contains(index)) { return false }
     data[index] = value
     return true
   }
@@ -97,8 +97,11 @@ public struct SmartList<Element: Sendable>: Sendable, RandomAccessCollection {
     for (index, item) in data.enumerated() { positions[key(item)] = index }
     for item in incoming {
       let itemKey = key(item)
-      if let position = positions[itemKey] { data[position] = item }
-      else { positions[itemKey] = data.count; data.append(item) }
+      if let position = positions[itemKey] {
+        data[position] = item
+        continue
+      }
+      positions[itemKey] = data.count; data.append(item)
     }
   }
 

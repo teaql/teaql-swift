@@ -200,8 +200,9 @@ public actor SQLExecutionEvidenceStore: RuntimeTelemetrySink {
 
   public func record(_ metadata: SQLExecutionMetadata) {
     let isSelect = metadata.operation == .select
-    guard mode == .all || (mode == .select && isSelect) || (mode == .mutation && !isSelect)
-    else { return }
+    if !(mode == .all || (mode == .select && isSelect) || (mode == .mutation && !isSelect)) {
+      return
+    }
     entries.append(LogPrivacy.project(metadata))
   }
 
@@ -332,7 +333,7 @@ public struct AuditedEntity<Entity: TeaQLEntity>: Sendable {
       _ = try MutationIntent(comment: reason)
       try validateLoadedIdentity()
       LoadedScalarRestoration.discardRestoredFields(of: entity)
-      guard try validateVersion() else { return entity }
+      if !(try validateVersion()) { return entity }
       return try await context.executeGraphSave(comment: reason, rootEntityType: Entity.descriptor.name, preparing: { graphContext, _ in
         try preflight(graphContext)
       }) { graphContext, session in
@@ -448,34 +449,35 @@ public struct AuditedEntity<Entity: TeaQLEntity>: Sendable {
     var values = pendingMutationRecord(entity, rooted: rooted)
     let originalVersion = rooted.flatMap { $0.teaqlEntityRoot.originalVersion($0.teaqlEntityKey) } ?? entity.version
     var mutation: Mutation
-    if let rooted, rooted.teaqlEntityRoot.isDeleted(rooted.teaqlEntityKey) {
-      guard entity.id != 0, entity.version != 0 else {
-        throw TeaQLError.execution("Deletion requires a loaded entity ID and version")
+    func buildMutation() throws -> Mutation {
+      if let rooted, rooted.teaqlEntityRoot.isDeleted(rooted.teaqlEntityKey) {
+        if entity.id == 0 || entity.version == 0 {
+          throw TeaQLError.execution("Deletion requires a loaded entity ID and version")
+        }
+        return Mutation(
+          kind: .delete,
+          entity: Entity.descriptor,
+          id: .int(entity.id),
+          expectedVersion: originalVersion,
+          auditReason: reason
+        )
       }
-      mutation = Mutation(
-        kind: .delete,
-        entity: Entity.descriptor,
-        id: .int(entity.id),
-        expectedVersion: originalVersion,
-        auditReason: reason
-      )
-    } else if entity.version == 0 || rooted.map({ $0.teaqlEntityRoot.isNew($0.teaqlEntityKey) }) == true {
-      let idName = Entity.descriptor.idProperty?.name ?? "id"
-      if entity.id == 0 { values.removeValue(forKey: idName) }
-      else { values[idName] = .int(entity.id) }
-      mutation = Mutation(
-        kind: .create,
-        entity: Entity.descriptor,
-        values: values,
-        auditReason: reason
-      )
-    } else {
-      guard entity.id != 0 else {
+      if entity.version == 0 || rooted.map({ $0.teaqlEntityRoot.isNew($0.teaqlEntityKey) }) == true {
+        let idName = Entity.descriptor.idProperty?.name ?? "id"
+        values[idName] = entity.id == 0 ? nil : .int(entity.id)
+        return Mutation(
+          kind: .create,
+          entity: Entity.descriptor,
+          values: values,
+          auditReason: reason
+        )
+      }
+      if entity.id == 0 {
         throw TeaQLError.execution("Persisted \(Entity.descriptor.name) must have a non-zero id")
       }
       values.removeValue(forKey: Entity.descriptor.idProperty?.name ?? "id")
       values.removeValue(forKey: Entity.descriptor.versionProperty?.name ?? "version")
-      mutation = Mutation(
+      return Mutation(
         kind: .update,
         entity: Entity.descriptor,
         id: .int(entity.id),
@@ -484,6 +486,7 @@ public struct AuditedEntity<Entity: TeaQLEntity>: Sendable {
         auditReason: reason
       )
     }
+    mutation = try buildMutation()
     if let snapshot = rooted?.teaqlLoadedSnapshot {
       for property in Entity.descriptor.properties {
         if let value = snapshot.record[property.name]
@@ -496,23 +499,25 @@ public struct AuditedEntity<Entity: TeaQLEntity>: Sendable {
   }
 
   private func persistedEntity(from result: MutationResult) throws -> Entity {
-    guard let record = result.persistedRecord else {
-      throw TeaQLError.execution(
-        "Mutation executor did not return authoritative persisted state for \(Entity.descriptor.name)")
-    }
-    // Providers return storage-column keys, while generated entity hydration is
-    // intentionally expressed in language-native property names.  Normalize at
-    // the runtime boundary so database-generated/defaulted and Checker/Fix
-    // values are visible on the authoritative entity returned by save().
-    var normalized = record
-    for property in Entity.descriptor.properties where normalized[property.name] == nil {
-      if let modelName = property.modelName, let value = record[modelName] {
-        normalized[property.name] = value
-      } else if let value = record[property.column] {
-        normalized[property.name] = value
+    if let record = result.persistedRecord {
+      // Providers return storage-column keys, while generated entity hydration is
+      // intentionally expressed in language-native property names.  Normalize at
+      // the runtime boundary so database-generated/defaulted and Checker/Fix
+      // values are visible on the authoritative entity returned by save().
+      var normalized = record
+      for property in Entity.descriptor.properties where normalized[property.name] == nil {
+        if let modelName = property.modelName, let value = record[modelName] {
+          normalized[property.name] = value
+          continue
+        }
+        if let value = record[property.column] {
+          normalized[property.name] = value
+        }
       }
+      return try Entity.from(record: normalized)
     }
-    return try Entity.from(record: normalized)
+    throw TeaQLError.execution(
+      "Mutation executor did not return authoritative persisted state for \(Entity.descriptor.name)")
   }
 }
 
@@ -586,9 +591,11 @@ private actor ContinuousPageState {
 
   func cursor(queryKey: String, offset: Int) -> ContinuousPageCursor? {
     let key = "\(queryKey):\(offset)"
-    guard let cursor = cursors[key] else { return nil }
-    guard cursor.expiresAt > Date() else { cursors.removeValue(forKey: key); return nil }
-    return cursor
+    if let cursor = cursors[key] {
+      if !(cursor.expiresAt > Date()) { cursors.removeValue(forKey: key); return nil }
+      return cursor
+    }
+    return nil
   }
 
   func put(queryKey: String, offset: Int, cursor: ContinuousPageCursor) {
@@ -808,18 +815,21 @@ public struct UserContext: Sendable {
   }
 
   private var contextTransactionExecutor: (any UserContextTransactionExecutor)? {
-    guard let writer = mutationExecutor as? any UserContextTransactionExecutor,
+    if let writer = mutationExecutor as? any UserContextTransactionExecutor,
       let reader = queryExecutor as? any UserContextTransactionExecutor,
-      writer === reader else { return nil }
-    return writer
+      writer === reader {
+      return writer
+    }
+    return nil
   }
 
   /// Group multiple saves using the UserContext passed to the callback.
   public func transaction<T: Sendable>(
     _ work: @Sendable (UserContext) async throws -> T
   ) async throws -> T {
-    guard graphSession == nil, standaloneFixInvocation == nil,
-      !GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) else {
+    if graphSession != nil ||
+      standaloneFixInvocation != nil ||
+      GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) {
       throw TeaQLError.execution("Cannot start a UserContext transaction inside a graph save")
     }
     if let userTransaction {
@@ -827,56 +837,56 @@ public struct UserContext: Sendable {
       do { return try await work(self) }
       catch { userTransaction.fail(error); throw error }
     }
-    guard let executor = contextTransactionExecutor else {
-      throw TeaQLError.execution("UserContext transaction requires one shared transactional query and mutation provider")
-    }
-    let lease = try await executor.beginUserContextTransaction()
-    let scope = UserContextTransactionScope(providerIdentity: ObjectIdentifier(executor))
-    var view = self
-    view.userTransaction = scope
-    view.queryExecutor = lease.queryExecutor
-    view.mutationExecutor = lease.mutationExecutor
-    view.graphTransactionGate = GraphTransactionGate()
-    view.mutationPolicyCoordinator = mutationPolicyCoordinator.fork()
-    view.continuousPageState = ContinuousPageState()
-    view.idSetObservationState = IdSetObservationState()
-    let result: Result<T, any Error>
-    do {
-      try Task.checkCancellation()
-      result = .success(try await work(view))
-    } catch { result = .failure(error) }
-    scope.closeAccess()
-    lease.closeAccess()
-    // Any admitted save settles its graph before the physical owner completes.
-    await view.graphTransactionGate.acquire()
-    view.graphTransactionGate.release(evidence: view.lastFixEvidence)
-    let completion = scope.takeCompletion()
-    let value: T
-    do {
-      if let failure = completion.failure { throw failure }
-      value = try result.get()
-      try Task.checkCancellation()
-    } catch {
-      do { try await lease.rollback() }
+    if let executor = contextTransactionExecutor {
+      let lease = try await executor.beginUserContextTransaction()
+      let scope = UserContextTransactionScope(providerIdentity: ObjectIdentifier(executor))
+      var view = self
+      view.userTransaction = scope
+      view.queryExecutor = lease.queryExecutor
+      view.mutationExecutor = lease.mutationExecutor
+      view.graphTransactionGate = GraphTransactionGate()
+      view.mutationPolicyCoordinator = mutationPolicyCoordinator.fork()
+      view.continuousPageState = ContinuousPageState()
+      view.idSetObservationState = IdSetObservationState()
+      let result: Result<T, any Error>
+      do {
+        try Task.checkCancellation()
+        result = .success(try await work(view))
+      } catch { result = .failure(error) }
+      scope.closeAccess()
+      lease.closeAccess()
+      // Any admitted save settles its graph before the physical owner completes.
+      await view.graphTransactionGate.acquire()
+      view.graphTransactionGate.release(evidence: view.lastFixEvidence)
+      let completion = scope.takeCompletion()
+      let value: T
+      do {
+        if let failure = completion.failure { throw failure }
+        value = try result.get()
+        try Task.checkCancellation()
+      } catch {
+        do { try await lease.rollback() }
+        catch {
+          completion.fence()
+          throw TransactionOutcomeUnknown()
+        }
+        completion.rollback()
+        throw error
+      }
+
+      var failures: [any Error] = []
+      do { try await lease.commit() }
+      catch let committed as GraphCommittedError { failures.append(contentsOf: committed.causes) }
       catch {
         completion.fence()
         throw TransactionOutcomeUnknown()
       }
-      completion.rollback()
-      throw error
+      failures += completeGraphActions(completion.graphs.flatMap(\.commitActions))
+      failures += await deliverGraphAudits(completion.events)
+      if !failures.isEmpty { throw GraphCommittedError(causes: failures) }
+      return value
     }
-
-    var failures: [any Error] = []
-    do { try await lease.commit() }
-    catch let committed as GraphCommittedError { failures.append(contentsOf: committed.causes) }
-    catch {
-      completion.fence()
-      throw TransactionOutcomeUnknown()
-    }
-    failures += completeGraphActions(completion.graphs.flatMap(\.commitActions))
-    failures += await deliverGraphAudits(completion.events)
-    if !failures.isEmpty { throw GraphCommittedError(causes: failures) }
-    return value
+    throw TeaQLError.execution("UserContext transaction requires one shared transactional query and mutation provider")
   }
 
   /// Covers generated admission failures that occur before a graph exists.
@@ -920,12 +930,13 @@ public struct UserContext: Sendable {
     preparation: (@Sendable (UserContext, GraphMutationSession) async throws -> Void)?,
     _ operation: @escaping @Sendable (UserContext, GraphMutationSession) async throws -> T
   ) async throws -> T {
-    guard graphSession == nil, standaloneFixInvocation == nil,
-      !GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) else {
+    if graphSession != nil ||
+      standaloneFixInvocation != nil ||
+      GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) {
       throw TeaQLError.execution("Independent graph save cannot implicitly join an active graph; pass its explicit session for composed children")
     }
     let transaction = mutationExecutor as? any GraphTransactionExecutor
-    guard userTransaction != nil || transaction != nil || contextTransactionExecutor != nil else {
+    if !(userTransaction != nil || transaction != nil || contextTransactionExecutor != nil) {
       throw TeaQLError.execution("The configured mutation provider does not support atomic graph saves")
     }
     await graphTransactionGate.acquire()
@@ -986,20 +997,27 @@ public struct UserContext: Sendable {
       try Task.checkCancellation()
       let emptyPreparedPlan = preparation != nil && session.preparedMutations.isEmptyPlan
       var executionContext = graphContext
-      if !emptyPreparedPlan, userTransaction == nil {
-        if let executor = contextTransactionExecutor {
-          let owned = try await executor.beginUserContextTransaction()
-          lease = owned
-          executionContext.queryExecutor = owned.queryExecutor
-          executionContext.mutationExecutor = owned.mutationExecutor
-        } else if let transaction {
-          try await transaction.beginGraphTransaction()
-          legacyTransactionStarted = true
+      func beginExecution() async throws {
+        if !emptyPreparedPlan, userTransaction == nil {
+          if let executor = contextTransactionExecutor {
+            let owned = try await executor.beginUserContextTransaction()
+            lease = owned
+            executionContext.queryExecutor = owned.queryExecutor
+            executionContext.mutationExecutor = owned.mutationExecutor
+            return
+          }
+          if let transaction {
+            try await transaction.beginGraphTransaction()
+            legacyTransactionStarted = true
+          }
+          return
         }
-      } else if emptyPreparedPlan {
-        let denied = GraphPreparationExecutor()
-        executionContext.queryExecutor = denied; executionContext.mutationExecutor = denied
+        if emptyPreparedPlan {
+          let denied = GraphPreparationExecutor()
+          executionContext.queryExecutor = denied; executionContext.mutationExecutor = denied
+        }
       }
+      try await beginExecution()
       let executingContext = executionContext
       result = try await GraphTransactionGate.Reentry.$active.withValue(
         GraphTransactionGate.Reentry.active.union([graphTransactionGate.id])) {
@@ -1014,13 +1032,19 @@ public struct UserContext: Sendable {
       retainedEvidence = completion.evidence
       mutationPolicyCoordinator.retain(policy.lastSnapshot)
       let failure: any Error
-      if let check = error as? CheckException {
-        failure = CheckException(CheckerMessages.translate(check.violations,config:session.checkerConfiguration!,runtime:runtime,origin:rootEntityType))
-      } else { failure = error }
+      func translatedFailure() -> any Error {
+        if let check = error as? CheckException {
+          return CheckException(CheckerMessages.translate(check.violations,config:session.checkerConfiguration!,runtime:runtime,origin:rootEntityType))
+        }
+        return error
+      }
+      failure = translatedFailure()
       if let userTransaction {
         userTransaction.enlist(completion)
         userTransaction.fail(failure)
-      } else if let lease {
+        throw failure
+      }
+      if let lease {
         lease.closeAccess()
         do { try await lease.rollback() }
         catch {
@@ -1028,10 +1052,10 @@ public struct UserContext: Sendable {
           throw TransactionOutcomeUnknown()
         }
         completion.rollback()
-      } else {
-        if legacyTransactionStarted { try? await transaction?.rollbackGraphTransaction() }
-        completion.rollback()
+        throw failure
       }
+      if legacyTransactionStarted { try? await transaction?.rollbackGraphTransaction() }
+      completion.rollback()
       throw failure
     }
     policy.endGraph()
@@ -1043,22 +1067,27 @@ public struct UserContext: Sendable {
       return result
     }
     var deliveryFailures: [any Error] = []
-    if let lease {
-      lease.closeAccess()
-      do { try await lease.commit() }
-      catch let committed as GraphCommittedError { deliveryFailures.append(contentsOf: committed.causes) }
-      catch {
-        completion.fence()
-        throw TransactionOutcomeUnknown()
+    func commitTransaction() async throws {
+      if let lease {
+        lease.closeAccess()
+        do { try await lease.commit() }
+        catch let committed as GraphCommittedError { deliveryFailures.append(contentsOf: committed.causes) }
+        catch {
+          completion.fence()
+          throw TransactionOutcomeUnknown()
+        }
+        return
       }
-    } else if legacyTransactionStarted {
-      do { try await transaction?.commitGraphTransaction() }
-      catch {
-        try? await transaction?.rollbackGraphTransaction()
-        completion.rollback()
-        throw error
+      if legacyTransactionStarted {
+        do { try await transaction?.commitGraphTransaction() }
+        catch {
+          try? await transaction?.rollbackGraphTransaction()
+          completion.rollback()
+          throw error
+        }
       }
     }
+    try await commitTransaction()
     deliveryFailures += completeGraphActions(completion.commitActions)
     graphTransactionGate.release(evidence: retainedEvidence)
     gateReleased = true
@@ -1088,7 +1117,7 @@ public struct UserContext: Sendable {
   public var fixTime: Date { graphSession?.fixTime ?? standaloneFixInvocation?.time ?? businessTime }
 
   private func requireProviderAccess() throws {
-    guard !GraphTransactionGate.Preparation.active.contains(graphTransactionGate.id) else {
+    if GraphTransactionGate.Preparation.active.contains(graphTransactionGate.id) {
       throw TeaQLError.execution("GRAPH_PREPARATION_CANNOT_ACCESS_PROVIDER")
     }
     try graphSession?.requireProviderAccess()
@@ -1096,13 +1125,16 @@ public struct UserContext: Sendable {
     try standaloneFixInvocation?.ensureActive()
   }
   public func recordFixEvidence(_ evidence: FixEvidence) {
-    if let graphSession { graphSession.recordFixEvidence(evidence) }
-    else { standaloneFixInvocation?.record(evidence) }
+    if let graphSession {
+      graphSession.recordFixEvidence(evidence)
+      return
+    }
+    standaloneFixInvocation?.record(evidence)
   }
   public var lastFixEvidence: [FixEvidence] { graphTransactionGate.lastFixEvidence }
 
   package func requireGraphSession(_ session: GraphMutationSession) throws {
-    guard graphSession === session else {
+    if !(graphSession === session) {
       throw TeaQLError.execution("Graph mutation requires its explicit invocation context and session")
     }
     try session.ensureActive()
@@ -1118,24 +1150,25 @@ public struct UserContext: Sendable {
   }
 
   public func requireActiveRoot(_ expectedType: String) throws -> ContextEntityRef {
-    guard let activeRoot else {
-      throw ContextRootError(reason: .missing, expectedType: expectedType, activeRoot: nil)
+    if let activeRoot {
+      if activeRoot.entity != expectedType {
+        throw ContextRootError(reason: .typeMismatch, expectedType: expectedType, activeRoot: activeRoot)
+      }
+      return activeRoot
     }
-    guard activeRoot.entity == expectedType else {
-      throw ContextRootError(reason: .typeMismatch, expectedType: expectedType, activeRoot: activeRoot)
-    }
-    return activeRoot
+    throw ContextRootError(reason: .missing, expectedType: expectedType, activeRoot: nil)
   }
 
   /// Explicitly reconciles a passive RuntimeModule through this context's provider.
   public func ensureSchema(_ module: RuntimeModule) async throws {
     try requireProviderAccess()
-    guard let provider = queryExecutor as? any SchemaExecutor else {
-      throw TeaQLError.execution(
-        "Ensure Schema requires a schema-aware provider; configured provider is \(queryExecutor.providerKind)")
+    if let provider = queryExecutor as? any SchemaExecutor {
+      try await provider.ensureSchema(module, context: self)
+      try await module.generatedBootstrap?(self)
+      return
     }
-    try await provider.ensureSchema(module, context: self)
-    try await module.generatedBootstrap?(self)
+    throw TeaQLError.execution(
+      "Ensure Schema requires a schema-aware provider; configured provider is \(queryExecutor.providerKind)")
   }
 
   /// SPI for generated modules. Bootstrap mutations use an isolated graph-save
@@ -1198,34 +1231,39 @@ public struct UserContext: Sendable {
   /// neither failures nor invalid values fall back to a different generator.
   public func generateInternalID(for entity: String) async throws -> Int64 {
     try Task.checkCancellation()
-    guard !entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    if entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       throw InternalIDError.invalidEntityName
     }
     try requireProviderAccess()
-    guard graphSession == nil, standaloneFixInvocation == nil,
-      !GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) else {
+    if graphSession != nil ||
+      standaloneFixInvocation != nil ||
+      GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) {
       throw InternalIDError.activeGraph
     }
     if let userTransaction {
       // SQL's durable reservation owns its own transaction. It cannot run on
       // an already leased SQLite connection or recycle an ID on rollback.
-      guard let internalIDGenerator else { throw InternalIDError.activeGraph }
-      if let provider = internalIDGenerator as? any UserContextTransactionExecutor,
-        ObjectIdentifier(provider) == userTransaction.providerIdentity { throw InternalIDError.activeGraph }
+      switch internalIDGenerator {
+      case let internalIDGenerator?:
+        if let provider = internalIDGenerator as? any UserContextTransactionExecutor,
+          ObjectIdentifier(provider) == userTransaction.providerIdentity { throw InternalIDError.activeGraph }
+      default:
+        throw InternalIDError.activeGraph
+      }
     }
-    guard let generator = internalIDGenerator ?? (mutationExecutor as? any InternalIDGenerator) else {
-      throw InternalIDError.unavailable
+    if let generator = internalIDGenerator ?? (mutationExecutor as? any InternalIDGenerator) {
+      await graphTransactionGate.acquire()
+      defer { graphTransactionGate.release(evidence: graphTransactionGate.lastFixEvidence) }
+      try Task.checkCancellation()
+      let value = try await GraphTransactionGate.Reentry.$active.withValue(
+        GraphTransactionGate.Reentry.active.union([graphTransactionGate.id])) {
+          try await generator.nextID(for: entity, context: self)
+      }
+      try Task.checkCancellation()
+      if !(value > 0) { throw InternalIDError.invalidValue(value) }
+      return value
     }
-    await graphTransactionGate.acquire()
-    defer { graphTransactionGate.release(evidence: graphTransactionGate.lastFixEvidence) }
-    try Task.checkCancellation()
-    let value = try await GraphTransactionGate.Reentry.$active.withValue(
-      GraphTransactionGate.Reentry.active.union([graphTransactionGate.id])) {
-        try await generator.nextID(for: entity, context: self)
-    }
-    try Task.checkCancellation()
-    guard value > 0 else { throw InternalIDError.invalidValue(value) }
-    return value
+    throw InternalIDError.unavailable
   }
 
   /// Applies trusted local defaults without exposing them as generated input.
@@ -1237,11 +1275,11 @@ public struct UserContext: Sendable {
     for initializer in entityInitializers {
       initializer(self, entityName, &initialized)
     }
-    guard let concrete = initialized as? Entity else {
-      preconditionFailure("Entity initializer changed the concrete type for \(entityName)")
+    if let concrete = initialized as? Entity {
+      entityCreationObserver?(self, entityName, concrete)
+      return concrete
     }
-    entityCreationObserver?(self, entityName, concrete)
-    return concrete
+    preconditionFailure("Entity initializer changed the concrete type for \(entityName)")
   }
 
   public func execute(_ query: SelectQuery) async throws -> QueryResult {
@@ -1270,8 +1308,10 @@ public struct UserContext: Sendable {
   }
 
   private func scopeAlreadyAuthorized(_ scope: QueryRequestScope) -> Bool {
-    guard let owner = ListExecutionState.owner else { return false }
-    return owner.context == queryExecutionContext && owner.authorized === scope
+    if let owner = ListExecutionState.owner {
+      return owner.context == queryExecutionContext && owner.authorized === scope
+    }
+    return false
   }
 
   private func withListOperation<Result: Sendable>(
@@ -1322,7 +1362,7 @@ public struct UserContext: Sendable {
       ["teaql.result.cardinality": .integer(Int64(rows.count))]
     }) { authorized in
       var query = authorized.query
-      guard query.groupBy.isEmpty else {
+      if !query.groupBy.isEmpty {
         throw TeaQLError.unsupportedQueryCapability("grouped projections require the record query terminal")
       }
       let countAlias = countRequested ? query.pageCountOperation?.alias : nil
@@ -1349,10 +1389,10 @@ public struct UserContext: Sendable {
         if let scalar = result.records.first {
           aggregations.merge(scalar) { _, value in value }
         }
-      } else {
-        rows = try result.records.enumerated().map { index, record in
-          try hydrate(record, result.loadedRelations[index] ?? [:])
-        }
+        return SmartList(rows, totalCount: total, aggregations: aggregations, facets: result.facets)
+      }
+      rows = try result.records.enumerated().map { index, record in
+        try hydrate(record, result.loadedRelations[index] ?? [:])
       }
       return SmartList(rows, totalCount: total, aggregations: aggregations, facets: result.facets)
     }
@@ -1376,8 +1416,13 @@ public struct UserContext: Sendable {
     // Root prose can mention a masked value bound only by a descendant. Capture
     // declared bindings before emitting parent logs, without fetching children.
     let invocationIntent: SQLExecutionMetadata?
-    if let inheritedIntent { invocationIntent = inheritedIntent }
-    else { invocationIntent = try await queryIntentProvenance(request.withQuery(validated)) }
+    func resolveIntent() async throws -> SQLExecutionMetadata? {
+      if let inheritedIntent {
+        return inheritedIntent
+      }
+      return try await queryIntentProvenance(request.withQuery(validated))
+    }
+    invocationIntent = try await resolveIntent()
     let idSetPrepared = try await prepareIdSetPagination(request.withQuery(validated), inheritedIntent: invocationIntent)
     let prepared = await prepareContinuousPage(idSetPrepared.query)
     var base = prepared.query
@@ -1386,27 +1431,28 @@ public struct UserContext: Sendable {
     base.facets = []
     let rawResult = try await executeProviderQuery(request.withQuery(base), inheritedIntent: invocationIntent)
     let result: QueryResult
-    if let execution = idSetPrepared.execution {
-      let order = Dictionary(uniqueKeysWithValues: execution.pageIds.enumerated().map { ($0.element, $0.offset) })
-      let records = rawResult.records.filter { row in
-        row["id"]?.int64Value.map { order[$0] != nil } ?? false
-      }.sorted { left, right in
-        order[left["id"]!.int64Value!]! < order[right["id"]!.int64Value!]!
+    func orderedPage() -> QueryResult {
+      if let execution = idSetPrepared.execution {
+        let order = Dictionary(uniqueKeysWithValues: execution.pageIds.enumerated().map { ($0.element, $0.offset) })
+        let records = rawResult.records.filter { row in
+          row["id"]?.int64Value.map { order[$0] != nil } ?? false
+        }.sorted { left, right in
+          order[left["id"]!.int64Value!]! < order[right["id"]!.int64Value!]!
+        }
+        return QueryResult(
+          records: records, backend: rawResult.backend, trace: rawResult.trace,
+          metadata: rawResult.metadata, facets: rawResult.facets)
       }
-      result = QueryResult(
-        records: records, backend: rawResult.backend, trace: rawResult.trace,
-        metadata: rawResult.metadata, facets: rawResult.facets)
-    } else {
-      result = rawResult
+      return rawResult
     }
+    result = orderedPage()
     await registerContinuousPage(prepared.execution, rows: result.records)
     // Capture just the requested assembly key, in the final provider row order,
     // before a to-one load can replace it (including replacement with null).
     let attachmentKeys = attachmentKey.map { key in result.records.map { $0[key] ?? .null } } ?? []
     let facets = try await executeFacets(request, query: validated, inheritedIntent: invocationIntent)
 
-    guard (!validated.relations.isEmpty || !validated.relationAggregates.isEmpty),
-      !result.records.isEmpty else {
+    if !((!validated.relations.isEmpty || !validated.relationAggregates.isEmpty)) || result.records.isEmpty {
       return QueryResult(
         records: result.records, backend: result.backend, trace: result.trace,
         metadata: result.metadata, facets: facets).attachingRelationKeys(attachmentKeys)
@@ -1416,45 +1462,51 @@ public struct UserContext: Sendable {
     var loadedRelations: [Int: [String: QueryResult]] = [:]
     let childIntent = LogPrivacy.inheritIntent(result.metadata, inherited: invocationIntent)
     for aggregate in validated.relationAggregates {
-      guard let parentID = validated.entity.idProperty else {
-        throw TeaQLError.unknownProperty(entity: validated.entity.name, property: "id")
-      }
-      let parentIDs = records.compactMap { $0[parentID.name] }
-      guard !parentIDs.isEmpty else { continue }
-      var child = aggregate.query.makeQuery()
-      child.tracePath = validated.tracePath + [TraceNode(
-        entity: child.entity.name, comment: "\(validated.entity.name).\(aggregate.relationName)",
-        purpose: "", level: validated.tracePath.count + 2,
-        kind: "relation", name: aggregate.relationName)]
-      guard let foreignKey = child.entity.property(named: aggregate.foreignKey) else {
+      if let parentID = validated.entity.idProperty {
+        let parentIDs = records.compactMap { $0[parentID.name] }
+        if parentIDs.isEmpty { continue }
+        var child = aggregate.query.makeQuery()
+        child.tracePath = validated.tracePath + [TraceNode(
+          entity: child.entity.name, comment: "\(validated.entity.name).\(aggregate.relationName)",
+          purpose: "", level: validated.tracePath.count + 2,
+          kind: "relation", name: aggregate.relationName)]
+        if let foreignKey = child.entity.property(named: aggregate.foreignKey) {
+          if child.aggregates.isEmpty {
+            child.aggregates = [QueryAggregate(.count, field: "*", alias: aggregate.alias)]
+          }
+          let valueAlias = child.aggregates.first?.alias ?? aggregate.alias
+          child.groupBy = [foreignKey.name]
+          child.groupByAliases = nil
+          child.projection = []
+          child.orderBy = []
+          child.offset = 0
+          child.limit = nil
+          child.relations = []
+          child.relationAggregates = []
+          let membership = TeaQLExpression.inList(foreignKey.name, parentIDs)
+          child.filter = child.filter.map { .and([$0, membership]) } ?? membership
+          let rows = try await execute(request.derive(child), inheritedIntent: childIntent).records
+          let pairs: [(TeaQLValue, TeaQLValue)] = rows.compactMap { row in
+            if let key = row[foreignKey.name], let value = row[valueAlias] {
+              return (normalizedRelationIdentity(key), value)
+            }
+            return nil
+          }
+          let values: [TeaQLValue: TeaQLValue] = Dictionary(uniqueKeysWithValues: pairs)
+          let emptyValue: TeaQLValue = child.aggregates.first?.function == .count ? .int(0) : .null
+          for index in records.indices {
+            if let id = records[index][parentID.name] {
+              records[index][aggregate.alias] = values[normalizedRelationIdentity(id)] ?? emptyValue
+              continue
+            }
+            continue
+          }
+          continue
+        }
         throw TeaQLError.unknownProperty(
           entity: child.entity.name, property: aggregate.foreignKey)
       }
-      if child.aggregates.isEmpty {
-        child.aggregates = [QueryAggregate(.count, field: "*", alias: aggregate.alias)]
-      }
-      let valueAlias = child.aggregates.first?.alias ?? aggregate.alias
-      child.groupBy = [foreignKey.name]
-      child.groupByAliases = nil
-      child.projection = []
-      child.orderBy = []
-      child.offset = 0
-      child.limit = nil
-      child.relations = []
-      child.relationAggregates = []
-      let membership = TeaQLExpression.inList(foreignKey.name, parentIDs)
-      child.filter = child.filter.map { .and([$0, membership]) } ?? membership
-      let rows = try await execute(request.derive(child), inheritedIntent: childIntent).records
-      let pairs: [(TeaQLValue, TeaQLValue)] = rows.compactMap { row in
-        guard let key = row[foreignKey.name], let value = row[valueAlias] else { return nil }
-        return (normalizedRelationIdentity(key), value)
-      }
-      let values: [TeaQLValue: TeaQLValue] = Dictionary(uniqueKeysWithValues: pairs)
-      let emptyValue: TeaQLValue = child.aggregates.first?.function == .count ? .int(0) : .null
-      for index in records.indices {
-        guard let id = records[index][parentID.name] else { continue }
-        records[index][aggregate.alias] = values[normalizedRelationIdentity(id)] ?? emptyValue
-      }
+      throw TeaQLError.unknownProperty(entity: validated.entity.name, property: "id")
     }
     for relation in validated.relations {
       // A preceding relation may replace a scalar field with its loaded object.
@@ -1510,20 +1562,22 @@ public struct UserContext: Sendable {
         var children: [TeaQLRecord] = []
         var childKeys: [TeaQLValue] = []
         var childRelations: [Int: [String: QueryResult]] = [:]
-        if useProbes {
-          for localValue in localValues {
-            var probe = child
-            probe.partitionBy = nil
-            let join = TeaQLExpression.equal(relation.foreignKey, localValue)
-            probe.filter = probe.filter.map { .and([$0, join]) } ?? join
-            let loaded = try await execute(request.derive(probe), inheritedIntent: childIntent,
-              attachmentKey: relation.foreignKey)
-            let start = children.count
-            for (index, relations) in loaded.loadedRelations { childRelations[start + index] = relations }
-            children.append(contentsOf: loaded.records)
-            childKeys.append(contentsOf: loaded.relationAttachmentKeys)
+        func loadChildren() async throws {
+          if useProbes {
+            for localValue in localValues {
+              var probe = child
+              probe.partitionBy = nil
+              let join = TeaQLExpression.equal(relation.foreignKey, localValue)
+              probe.filter = probe.filter.map { .and([$0, join]) } ?? join
+              let loaded = try await execute(request.derive(probe), inheritedIntent: childIntent,
+                attachmentKey: relation.foreignKey)
+              let start = children.count
+              for (index, relations) in loaded.loadedRelations { childRelations[start + index] = relations }
+              children.append(contentsOf: loaded.records)
+              childKeys.append(contentsOf: loaded.relationAttachmentKeys)
+            }
+            return
           }
-        } else {
           if child.limit != nil { child.partitionBy = relation.foreignKey }
           let join = TeaQLExpression.inList(relation.foreignKey, localValues)
           child.filter = child.filter.map { .and([$0, join]) } ?? join
@@ -1533,7 +1587,8 @@ public struct UserContext: Sendable {
           childKeys = loaded.relationAttachmentKeys
           childRelations = loaded.loadedRelations
         }
-        guard childKeys.count == children.count else {
+        try await loadChildren()
+        if childKeys.count != children.count {
           throw TeaQLError.execution("Relation assembly key count differs from row count")
         }
         var grouped: [TeaQLValue: [Int]] = [:]
@@ -1584,82 +1639,88 @@ public struct UserContext: Sendable {
     var facets: [String: SmartList<TeaQLRecord>] = [:]
     for facet in query.facets {
       var child = facet.query.makeQuery()
-      guard let facetScope = child.requestScope?.parent, facetScope.isFacet else {
-        throw TeaQLError.execution("QUERY_FACET_SCOPE_REQUIRED")
-      }
-      let countAliases = child.aggregates.filter { $0.function == .count }.map(\.alias)
-      let aliases = countAliases.isEmpty ? ["count"] : countAliases
-      let helper = facetScope.helper(entity: query.entity.name, comment: "aggregate \(facetScope.relation)")
-      var membership = query
-      membership.facets = []; membership.relations = []; membership.relationAggregates = []
-      membership.aggregates = aliases.map { QueryAggregate(.count, field: "*", alias: $0) }
-      membership.groupBy = [facet.relationName]; membership.orderBy = []
-      membership.groupByAliases = nil
-      membership.partitionBy = nil; membership.offset = 0; membership.limit = nil
-      membership.projection = []
-      let rows = try await execute(request.derive(membership, scope: helper), inheritedIntent: inheritedIntent).records
-      var counts: [TeaQLValue: TeaQLRecord] = [:]
-      for row in rows {
-        guard let value = row[facet.relationName], value != .null else { continue }
-        counts[normalizedRelationIdentity(value)] = row
-      }
-      child.aggregates.removeAll { $0.function == .count }
-      // Reverse aggregates must use the entire filtered source set, not the
-      // visible page and not all rows referencing the facet value.
-      var source = query
-      source.relations = []; source.relationAggregates = []; source.facets = []
-      source.aggregates = []; source.groupBy = []; source.orderBy = []
-      source.groupByAliases = nil
-      source.offset = 0; source.limit = nil; source.partitionBy = nil
-      source.continuousPage = nil; source.idSetPagination = nil; source.projection = ["id"]
-      child.relationAggregates = child.relationAggregates.map { aggregate in
-        var nested = aggregate.query.makeQuery()
-        if nested.entity.name == source.entity.name {
-          let restriction = TeaQLExpression.inSubquery("id", RelationQueryPlan(source), "id")
-          nested.filter = nested.filter.map { .and([$0, restriction]) } ?? restriction
+      if let facetScope = child.requestScope?.parent, facetScope.isFacet {
+        let countAliases = child.aggregates.filter { $0.function == .count }.map(\.alias)
+        let aliases = countAliases.isEmpty ? ["count"] : countAliases
+        let helper = facetScope.helper(entity: query.entity.name, comment: "aggregate \(facetScope.relation)")
+        var membership = query
+        membership.facets = []; membership.relations = []; membership.relationAggregates = []
+        membership.aggregates = aliases.map { QueryAggregate(.count, field: "*", alias: $0) }
+        membership.groupBy = [facet.relationName]; membership.orderBy = []
+        membership.groupByAliases = nil
+        membership.partitionBy = nil; membership.offset = 0; membership.limit = nil
+        membership.projection = []
+        let rows = try await execute(request.derive(membership, scope: helper), inheritedIntent: inheritedIntent).records
+        var counts: [TeaQLValue: TeaQLRecord] = [:]
+        for row in rows {
+          if let value = row[facet.relationName], value != .null {
+            counts[normalizedRelationIdentity(value)] = row
+            continue
+          }
+          continue
         }
-        return RelationAggregateLoad(relationName: aggregate.relationName, foreignKey: aggregate.foreignKey,
-          alias: aggregate.alias, query: nested, singleResult: aggregate.singleResult, operation: aggregate.operation)
-      }
-      child.tracePath = query.tracePath + [TraceNode(
-        entity: child.entity.name, comment: "\(query.entity.name).\(facet.relationName)",
-        purpose: "", level: query.tracePath.count + 2, kind: "relation", name: facet.relationName)]
-      // Restrict before pagination and recursion so nested counts cannot include
-      // target candidates excluded by their parent's membership.
-      if !facet.includeAllFacets {
-        let filter = TeaQLExpression.inList("id", Array(counts.keys))
-        child.filter = child.filter.map { .and([$0, filter]) } ?? filter
-      }
-      let loaded = try await execute(request.derive(child), inheritedIntent: inheritedIntent)
-      let decorated = loaded.records.filter { row in
-        facet.includeAllFacets || row["id"].map { counts[normalizedRelationIdentity($0)] != nil } == true
-      }.map { row in
-        var copy = row
-        if let id = row["id"] {
-          for alias in aliases { copy[alias] = counts[normalizedRelationIdentity(id)]?[alias] ?? .int(0) }
+        child.aggregates.removeAll { $0.function == .count }
+        // Reverse aggregates must use the entire filtered source set, not the
+        // visible page and not all rows referencing the facet value.
+        var source = query
+        source.relations = []; source.relationAggregates = []; source.facets = []
+        source.aggregates = []; source.groupBy = []; source.orderBy = []
+        source.groupByAliases = nil
+        source.offset = 0; source.limit = nil; source.partitionBy = nil
+        source.continuousPage = nil; source.idSetPagination = nil; source.projection = ["id"]
+        child.relationAggregates = child.relationAggregates.map { aggregate in
+          var nested = aggregate.query.makeQuery()
+          if nested.entity.name == source.entity.name {
+            let restriction = TeaQLExpression.inSubquery("id", RelationQueryPlan(source), "id")
+            nested.filter = nested.filter.map { .and([$0, restriction]) } ?? restriction
+          }
+          return RelationAggregateLoad(relationName: aggregate.relationName, foreignKey: aggregate.foreignKey,
+            alias: aggregate.alias, query: nested, singleResult: aggregate.singleResult, operation: aggregate.operation)
         }
-        return copy
+        child.tracePath = query.tracePath + [TraceNode(
+          entity: child.entity.name, comment: "\(query.entity.name).\(facet.relationName)",
+          purpose: "", level: query.tracePath.count + 2, kind: "relation", name: facet.relationName)]
+        // Restrict before pagination and recursion so nested counts cannot include
+        // target candidates excluded by their parent's membership.
+        if !facet.includeAllFacets {
+          let filter = TeaQLExpression.inList("id", Array(counts.keys))
+          child.filter = child.filter.map { .and([$0, filter]) } ?? filter
+        }
+        let loaded = try await execute(request.derive(child), inheritedIntent: inheritedIntent)
+        let decorated = loaded.records.filter { row in
+          facet.includeAllFacets || row["id"].map { counts[normalizedRelationIdentity($0)] != nil } == true
+        }.map { row in
+          var copy = row
+          if let id = row["id"] {
+            for alias in aliases { copy[alias] = counts[normalizedRelationIdentity(id)]?[alias] ?? .int(0) }
+          }
+          return copy
+        }
+        facets[facet.name] = SmartList(decorated, facets: loaded.facets)
+        continue
       }
-      facets[facet.name] = SmartList(decorated, facets: loaded.facets)
+      throw TeaQLError.execution("QUERY_FACET_SCOPE_REQUIRED")
     }
     return facets
   }
 
   private func queryIntentProvenance(_ request: QueryRequest) async throws -> SQLExecutionMetadata? {
-    guard let provider = queryExecutor as? any QueryIntentProvenanceExecutor else { return nil }
-    var source: SQLExecutionMetadata? = try await provider.queryIntentProvenance(request)
-    let query = request.query
-    let children = query.relations.map { $0.query.makeQuery() }
-      + query.relationAggregates.map { $0.query.makeQuery() }
-      + query.facets.map { $0.query.makeQuery() }
-    for child in children {
-      source = LogPrivacy.inheritIntent(
-        // Preserve the child's captured ownership while compiling provenance.
-        // Rebinding it as the outer root wrongly re-applies the outer ceiling
-        // before a valid wide Top-N child can execute.
-        try await queryIntentProvenance(request.derive(child)), inherited: source)
+    if let provider = queryExecutor as? any QueryIntentProvenanceExecutor {
+      var source: SQLExecutionMetadata? = try await provider.queryIntentProvenance(request)
+      let query = request.query
+      let children = query.relations.map { $0.query.makeQuery() }
+        + query.relationAggregates.map { $0.query.makeQuery() }
+        + query.facets.map { $0.query.makeQuery() }
+      for child in children {
+        source = LogPrivacy.inheritIntent(
+          // Preserve the child's captured ownership while compiling provenance.
+          // Rebinding it as the outer root wrongly re-applies the outer ceiling
+          // before a valid wide Top-N child can execute.
+          try await queryIntentProvenance(request.derive(child)), inherited: source)
+      }
+      return source
     }
-    return source
+    return nil
   }
 
   private func recordTelemetrySQL(_ metadata: SQLExecutionMetadata,
@@ -1711,69 +1772,65 @@ public struct UserContext: Sendable {
       local.idSetPagination = nil
       return (local, nil)
     }
-    guard let options = query.idSetPagination else {
-      await idSetObservationState.observe("ID_SET_DISABLED")
-      return (query, nil)
-    }
-    guard let limit = query.limit, limit > 0, query.aggregates.isEmpty,
-      query.groupBy.isEmpty, query.partitionBy == nil
-    else {
+    if let options = query.idSetPagination {
+      if let limit = query.limit, limit > 0, query.aggregates.isEmpty, query.groupBy.isEmpty, query.partitionBy == nil {
+        let idField = query.entity.idProperty?.name ?? "id"
+        var stable = query
+        if !stable.orderBy.contains(where: { $0.field == idField }) {
+          stable.orderBy.append(OrderBy(idField, .ascending))
+        }
+        var normalized = stable
+        normalized.offset = 0; normalized.limit = nil; normalized.projection = []
+        normalized.relations = []; normalized.relationAggregates = []; normalized.facets = []
+        normalized.comment = nil; normalized.purpose = nil
+        normalized.idSetPagination = nil; normalized.continuousPage = nil
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let encoded = try encoder.encode(normalized)
+        let security = "\(actor ?? "")|\(trustedTenant ?? "")|\(activeRoot.map { "\($0.entity):\($0.id)" } ?? "")|\(requestPolicy.idSetIdentity)|\(queryExecutor.idSetDataSourceIdentity)"
+        let key = "teaql:id-set:v1:\(options.namespace):\(security):\(encoded.base64EncodedString())"
+        let stableSnapshot = stable
+        do {
+          let (retained, built) = try await idSetStore.obtain(key: key) {
+            var idQuery = stableSnapshot
+            idQuery.offset = 0
+            idQuery.limit = options.maxIds == Int.max ? Int.max : options.maxIds + 1
+            idQuery.projection = [idField]
+            idQuery.relations = []; idQuery.relationAggregates = []; idQuery.facets = []
+            idQuery.idSetPagination = nil; idQuery.continuousPage = nil
+            idQuery.requestScope = request.scope.helper(entity: query.entity.name,
+              comment: "collect \(query.entity.name) IDs for pagination")
+            let result = try await executeProviderQuery(try QueryRequest(query: idQuery), inheritedIntent: inheritedIntent)
+            let ids = result.records.compactMap { $0[idField]?.int64Value }
+            if !(ids.count <= options.maxIds) { throw IdSetBuildError.limitExceeded(ids.count) }
+            return RetainedIdSet(
+              ids: ids, expiresAt: Date().addingTimeInterval(TimeInterval(options.ttlSeconds)))
+          }
+          await idSetObservationState.observe(
+            built ? "ID_SET_BUILD" : "ID_SET_HIT", count: retained.ids.count, accuracy: "EXACT")
+          let pageIds = Array(retained.ids.dropFirst(query.offset).prefix(limit))
+          var page = query
+          page.offset = 0; page.limit = nil
+          page.idSetPagination = nil; page.continuousPage = nil
+          let membership = TeaQLExpression.inList(idField, pageIds.map(TeaQLValue.int))
+          page.filter = page.filter.map { .and([$0, membership]) } ?? membership
+          return (page, IdSetExecution(pageIds: pageIds))
+        } catch IdSetBuildError.limitExceeded(let count) {
+          await idSetObservationState.observe(
+            "ID_SET_FALLBACK_LIMIT_EXCEEDED", count: count, accuracy: "LOWER_BOUND")
+          var fallback = query; fallback.idSetPagination = nil
+          return (fallback, nil)
+        } catch {
+          await idSetObservationState.observe("ID_SET_FALLBACK_STORE_UNAVAILABLE")
+          var fallback = query; fallback.idSetPagination = nil
+          return (fallback, nil)
+        }
+      }
       await idSetObservationState.observe("ID_SET_FALLBACK_UNSUPPORTED_SHAPE")
       var fallback = query; fallback.idSetPagination = nil
       return (fallback, nil)
     }
-    let idField = query.entity.idProperty?.name ?? "id"
-    var stable = query
-    if !stable.orderBy.contains(where: { $0.field == idField }) {
-      stable.orderBy.append(OrderBy(idField, .ascending))
-    }
-    var normalized = stable
-    normalized.offset = 0; normalized.limit = nil; normalized.projection = []
-    normalized.relations = []; normalized.relationAggregates = []; normalized.facets = []
-    normalized.comment = nil; normalized.purpose = nil
-    normalized.idSetPagination = nil; normalized.continuousPage = nil
-    let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-    let encoded = try encoder.encode(normalized)
-    let security = "\(actor ?? "")|\(trustedTenant ?? "")|\(activeRoot.map { "\($0.entity):\($0.id)" } ?? "")|\(requestPolicy.idSetIdentity)|\(queryExecutor.idSetDataSourceIdentity)"
-    let key = "teaql:id-set:v1:\(options.namespace):\(security):\(encoded.base64EncodedString())"
-    let stableSnapshot = stable
-    do {
-      let (retained, built) = try await idSetStore.obtain(key: key) {
-        var idQuery = stableSnapshot
-        idQuery.offset = 0
-        idQuery.limit = options.maxIds == Int.max ? Int.max : options.maxIds + 1
-        idQuery.projection = [idField]
-        idQuery.relations = []; idQuery.relationAggregates = []; idQuery.facets = []
-        idQuery.idSetPagination = nil; idQuery.continuousPage = nil
-        idQuery.requestScope = request.scope.helper(entity: query.entity.name,
-          comment: "collect \(query.entity.name) IDs for pagination")
-        let result = try await executeProviderQuery(try QueryRequest(query: idQuery), inheritedIntent: inheritedIntent)
-        let ids = result.records.compactMap { $0[idField]?.int64Value }
-        guard ids.count <= options.maxIds else {
-          throw IdSetBuildError.limitExceeded(ids.count)
-        }
-        return RetainedIdSet(
-          ids: ids, expiresAt: Date().addingTimeInterval(TimeInterval(options.ttlSeconds)))
-      }
-      await idSetObservationState.observe(
-        built ? "ID_SET_BUILD" : "ID_SET_HIT", count: retained.ids.count, accuracy: "EXACT")
-      let pageIds = Array(retained.ids.dropFirst(query.offset).prefix(limit))
-      var page = query
-      page.offset = 0; page.limit = nil
-      page.idSetPagination = nil; page.continuousPage = nil
-      let membership = TeaQLExpression.inList(idField, pageIds.map(TeaQLValue.int))
-      page.filter = page.filter.map { .and([$0, membership]) } ?? membership
-      return (page, IdSetExecution(pageIds: pageIds))
-    } catch IdSetBuildError.limitExceeded(let count) {
-      await idSetObservationState.observe(
-        "ID_SET_FALLBACK_LIMIT_EXCEEDED", count: count, accuracy: "LOWER_BOUND")
-      var fallback = query; fallback.idSetPagination = nil
-      return (fallback, nil)
-    } catch {
-      await idSetObservationState.observe("ID_SET_FALLBACK_STORE_UNAVAILABLE")
-      var fallback = query; fallback.idSetPagination = nil
-      return (fallback, nil)
-    }
+    await idSetObservationState.observe("ID_SET_DISABLED")
+    return (query, nil)
   }
 
   private func prepareContinuousPage(
@@ -1784,63 +1841,67 @@ public struct UserContext: Sendable {
       local.continuousPage = nil
       return (local, nil)
     }
-    guard let options = query.continuousPage else {
-      await continuousPageState.observe("DISABLED")
-      return (query, nil)
-    }
-    guard let limit = query.limit, query.orderBy.count == 1,
-      query.orderBy[0].field == (query.entity.idProperty?.name ?? "id"),
-      query.aggregates.isEmpty, query.groupBy.isEmpty, query.partitionBy == nil
-    else {
+    if let options = query.continuousPage {
+      if let limit = query.limit,
+        query.orderBy.count == 1,
+        query.orderBy[0].field == (query.entity.idProperty?.name ?? "id"),
+        query.aggregates.isEmpty,
+        query.groupBy.isEmpty,
+        query.partitionBy == nil {
+        var normalized = query
+        normalized.offset = 0
+        normalized.comment = nil
+        normalized.purpose = nil
+        normalized.continuousPage = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let encoded = (try? encoder.encode(normalized)) ?? Data()
+        let key = "teaql:continuous-page:v1:\(options.namespace):\(encoded.base64EncodedString())"
+        if query.offset == 0 {
+          await continuousPageState.observe("OFFSET_FALLBACK:FIRST_PAGE")
+          return (query, ContinuousPageExecution(
+            queryKey: key, originalOffset: 0, limit: limit, ttlSeconds: options.ttlSeconds,
+            optimized: false, cursorID: nil))
+        }
+        if let cursor = await continuousPageState.cursor(queryKey: key, offset: query.offset) {
+          var seek = query
+          seek.offset = 0
+          let condition: TeaQLExpression = query.orderBy[0].direction == .descending
+            ? .lessThan(query.orderBy[0].field, cursor.boundary)
+            : .greaterThan(query.orderBy[0].field, cursor.boundary)
+          seek.filter = seek.filter.map { .and([$0, condition]) } ?? condition
+          await continuousPageState.observe("CURSOR_SEEK", cursorID: cursor.id)
+          return (seek, ContinuousPageExecution(
+            queryKey: key, originalOffset: query.offset, limit: limit,
+            ttlSeconds: options.ttlSeconds, optimized: true, cursorID: cursor.id))
+        }
+        await continuousPageState.observe("OFFSET_FALLBACK:CACHE_MISS")
+        return (query, ContinuousPageExecution(
+          queryKey: key, originalOffset: query.offset, limit: limit,
+          ttlSeconds: options.ttlSeconds, optimized: false, cursorID: nil))
+      }
       await continuousPageState.observe("OFFSET_FALLBACK:UNSUPPORTED_QUERY_SHAPE")
       return (query, nil)
     }
-    var normalized = query
-    normalized.offset = 0
-    normalized.comment = nil
-    normalized.purpose = nil
-    normalized.continuousPage = nil
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    let encoded = (try? encoder.encode(normalized)) ?? Data()
-    let key = "teaql:continuous-page:v1:\(options.namespace):\(encoded.base64EncodedString())"
-    if query.offset == 0 {
-      await continuousPageState.observe("OFFSET_FALLBACK:FIRST_PAGE")
-      return (query, ContinuousPageExecution(
-        queryKey: key, originalOffset: 0, limit: limit, ttlSeconds: options.ttlSeconds,
-        optimized: false, cursorID: nil))
-    }
-    guard let cursor = await continuousPageState.cursor(queryKey: key, offset: query.offset) else {
-      await continuousPageState.observe("OFFSET_FALLBACK:CACHE_MISS")
-      return (query, ContinuousPageExecution(
-        queryKey: key, originalOffset: query.offset, limit: limit,
-        ttlSeconds: options.ttlSeconds, optimized: false, cursorID: nil))
-    }
-    var seek = query
-    seek.offset = 0
-    let condition: TeaQLExpression = query.orderBy[0].direction == .descending
-      ? .lessThan(query.orderBy[0].field, cursor.boundary)
-      : .greaterThan(query.orderBy[0].field, cursor.boundary)
-    seek.filter = seek.filter.map { .and([$0, condition]) } ?? condition
-    await continuousPageState.observe("CURSOR_SEEK", cursorID: cursor.id)
-    return (seek, ContinuousPageExecution(
-      queryKey: key, originalOffset: query.offset, limit: limit,
-      ttlSeconds: options.ttlSeconds, optimized: true, cursorID: cursor.id))
+    await continuousPageState.observe("DISABLED")
+    return (query, nil)
   }
 
   private func registerContinuousPage(
     _ execution: ContinuousPageExecution?, rows: [TeaQLRecord]
   ) async {
-    guard let execution, rows.count == execution.limit,
-      let boundary = rows.last?["id"], boundary != .null else { return }
-    await continuousPageState.put(
-      queryKey: execution.queryKey, offset: execution.originalOffset + rows.count,
-      cursor: ContinuousPageCursor(
-        id: "cpg_\(UUID().uuidString.lowercased())", boundary: boundary,
-        expiresAt: Date().addingTimeInterval(TimeInterval(execution.ttlSeconds))))
-    if execution.optimized {
-      await continuousPageState.observe("CURSOR_SEEK", cursorID: execution.cursorID)
+    if let execution, rows.count == execution.limit, let boundary = rows.last?["id"], boundary != .null {
+      await continuousPageState.put(
+        queryKey: execution.queryKey, offset: execution.originalOffset + rows.count,
+        cursor: ContinuousPageCursor(
+          id: "cpg_\(UUID().uuidString.lowercased())", boundary: boundary,
+          expiresAt: Date().addingTimeInterval(TimeInterval(execution.ttlSeconds))))
+      if execution.optimized {
+        await continuousPageState.observe("CURSOR_SEEK", cursorID: execution.cursorID)
+      }
+      return
     }
+    return
   }
 
   private func normalizedRelationIdentity(_ value: TeaQLValue) -> TeaQLValue {
@@ -1950,7 +2011,7 @@ public struct UserContext: Sendable {
   /// preflight, invocation-local privacy, atomic execution and committed audit.
   public func execute(_ request: MutationBatchRequest) async throws -> [MutationResult] {
     let mutations = request.mutations
-    guard !mutations.isEmpty else { return [] }
+    if mutations.isEmpty { return [] }
     // Admission is a separate complete pass: a later exhausted row must not
     // let an earlier sibling run customer Fix or policy code.
     for mutation in mutations { _ = try mutation.validatedForExecution() }
@@ -1983,16 +2044,21 @@ public struct UserContext: Sendable {
     let request = try MutationRequest(mutation: mutation)
     let standalone = graphSession == nil
     if standalone {
-      guard !GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) else {
+      if GraphTransactionGate.Reentry.active.contains(graphTransactionGate.id) {
         throw TeaQLError.execution("Mutation cannot implicitly enter another graph; use its explicit invocation context")
       }
       await graphTransactionGate.acquire()
     }
     defer { if standalone { graphTransactionGate.release(evidence: graphTransactionGate.lastFixEvidence) } }
-    if standalone {
-      try userTransaction?.requireWritable()
-      userTransaction?.track(ledgerRoot)
-    } else { graphSession?.track(ledgerRoot) }
+    func trackLedger() throws {
+      if standalone {
+        try userTransaction?.requireWritable()
+        userTransaction?.track(ledgerRoot)
+        return
+      }
+      graphSession?.track(ledgerRoot)
+    }
+    try trackLedger()
     return try await operationTelemetry.withOperation(
       RuntimeOperation(
         family: "mutation", name: "\(mutation.entity.name).\(mutation.kind.rawValue)",
@@ -2022,12 +2088,14 @@ public struct UserContext: Sendable {
       return try await invocation.executeMutation(mutation, ledgerRoot: ledgerRoot, ledgerKey: ledgerKey)
     }
     let validated: Mutation
-    if let session = graphSession, let prepared = try session.preparedMutations.consume(
-      mutation, ledger: ledgerRoot, ledgerKey: ledgerKey, rootComment: session.intent.comment) {
-      validated = prepared
-    } else {
-      validated = try checkAndFixMutation(mutation, ledgerRoot: ledgerRoot, ledgerKey: ledgerKey)
+    func validateMutation() throws -> Mutation {
+      if let session = graphSession, let prepared = try session.preparedMutations.consume(
+            mutation, ledger: ledgerRoot, ledgerKey: ledgerKey, rootComment: session.intent.comment) {
+        return prepared
+      }
+      return try checkAndFixMutation(mutation, ledgerRoot: ledgerRoot, ledgerKey: ledgerKey)
     }
+    validated = try validateMutation()
     let oldProvenance = LogPrivacy.loadedMutationSource(validated)
     let invocationProvenance = LogPrivacy.inheritIntent(oldProvenance, inherited: graphSession?.intentProvenance)
     let mutationGovernance = try mutationPolicyCoordinator.enter(
@@ -2095,22 +2163,32 @@ public struct UserContext: Sendable {
             occurredAt: fixTime,
             mutationGovernance: mutationGovernance,
             mutationLineage: lineage)
-        if let graphSession { try graphSession.bufferAudit(event, values: auditValues) }
-        else {
-          let safeEvent = AuditEvent(entity: event.entity, entityID: event.entityID,
-            operation: event.operation, reason: LogPrivacy.scrub(reason, values: auditValues),
-            actor: event.actor, category: event.category, occurredAt: event.occurredAt,
-            mutationGovernance: event.mutationGovernance,
-            mutationLineage: TraceChain.maskLineage(lineage, values: auditValues))
-          if let userTransaction { userTransaction.bufferAudit(safeEvent) }
-          else { try await loggingAuditSink.record(safeEvent) }
+        if let graphSession {
+          try graphSession.bufferAudit(event, values: auditValues)
+          return
+        }
+        let safeEvent = AuditEvent(entity: event.entity, entityID: event.entityID,
+          operation: event.operation, reason: LogPrivacy.scrub(reason, values: auditValues),
+          actor: event.actor, category: event.category, occurredAt: event.occurredAt,
+          mutationGovernance: event.mutationGovernance,
+          mutationLineage: TraceChain.maskLineage(lineage, values: auditValues))
+        switch userTransaction {
+        case let userTransaction?:
+          userTransaction.bufferAudit(safeEvent)
+        default:
+          try await loggingAuditSink.record(safeEvent)
         }
       }
-      if auditSink != nil {
-        try await operationTelemetry.withOperation(RuntimeOperation(family: "audit", name: "\(validated.entity.name).event",
-          attributes: ["teaql.entity.type": .string(validated.entity.name), "teaql.mutation.kind": .string(validated.kind.rawValue),
-            "teaql.audit.changed_field_count": .integer(Int64(validated.values.count))]), publish)
-      } else { try await publish() }
+      func deliverAudit() async throws {
+        if auditSink != nil {
+          try await operationTelemetry.withOperation(RuntimeOperation(family: "audit", name: "\(validated.entity.name).event",
+            attributes: ["teaql.entity.type": .string(validated.entity.name), "teaql.mutation.kind": .string(validated.kind.rawValue),
+              "teaql.audit.changed_field_count": .integer(Int64(validated.values.count))]), publish)
+          return
+        }
+        try await publish()
+      }
+      try await deliverAudit()
     }
     // Preserve executed SQL diagnostics before rejecting a cancelled or changed
     // graph. Standalone providers may have already committed: only a graph can
@@ -2144,13 +2222,18 @@ public struct UserContext: Sendable {
       !state.isNew, !state.isDeleted, validated.id == ledgerKey?.id {
       baseline = loadedSnapshot
       for (field, value) in validated.values {
-        guard let property = validated.entity.property(named: field), !property.isID, !property.isVersion,
-          field == (property.modelName ?? property.name) else { continue }
-        let aliases = [property.name, property.modelName ?? property.name, property.column]
-        let known = aliases.compactMap { loadedSnapshot.record[$0] }
-        if !known.isEmpty && known.allSatisfy({ LoadedScalarRestoration.same(value, $0, property: property) }) {
-          restored[field] = value; validated.values.removeValue(forKey: field)
+        if let property = validated.entity.property(named: field),
+          !property.isID,
+          !property.isVersion,
+          field == (property.modelName ?? property.name) {
+          let aliases = [property.name, property.modelName ?? property.name, property.column]
+          let known = aliases.compactMap { loadedSnapshot.record[$0] }
+          if !known.isEmpty && known.allSatisfy({ LoadedScalarRestoration.same(value, $0, property: property) }) {
+            restored[field] = value; validated.values.removeValue(forKey: field)
+          }
+          continue
         }
+        continue
       }
     }
     try graphSession?.preparedMutations.record(original: original, fixed: validated,
@@ -2169,20 +2252,24 @@ public struct UserContext: Sendable {
   @_spi(Generated) public func bindGraphReference<Source: TeaQLMutationRootedEntity, Target: TeaQLMutationRootedEntity>(
     _ source: Source, field: String, to target: Target
   ) throws {
-    guard let session = graphSession,
-      GraphTransactionGate.Preparation.active.contains(graphTransactionGate.id) else {
-      throw MutationPolicyError.preflightAfterReview
+    if let session = graphSession, GraphTransactionGate.Preparation.active.contains(graphTransactionGate.id) {
+      try session.ensureActive()
+      if source.teaqlEntityRoot === target.teaqlEntityRoot,
+        runtime.entity(named: Source.descriptor.name) == Source.descriptor,
+        runtime.entity(named: Target.descriptor.name) == Target.descriptor,
+        let property = Source.descriptor.property(named: field),
+        property.isRelation,
+        property.referencedEntity == Target.descriptor.name,
+        field == (property.modelName ?? property.name),
+        target.id == 0,
+        target.version == 0 {
+        try session.preparedMutations.bind(source: source.teaqlEntityKey, field: field,
+          target: target.teaqlEntityKey, targetEntity: Target.descriptor, ledger: source.teaqlEntityRoot)
+        return
+      }
+      throw MutationPolicyError.operationOutsideReviewedPlan
     }
-    try session.ensureActive()
-    guard source.teaqlEntityRoot === target.teaqlEntityRoot,
-      runtime.entity(named: Source.descriptor.name) == Source.descriptor,
-      runtime.entity(named: Target.descriptor.name) == Target.descriptor,
-      let property = Source.descriptor.property(named: field), property.isRelation,
-      property.referencedEntity == Target.descriptor.name,
-      field == (property.modelName ?? property.name), target.id == 0,
-      target.version == 0 else { throw MutationPolicyError.operationOutsideReviewedPlan }
-    try session.preparedMutations.bind(source: source.teaqlEntityKey, field: field,
-      target: target.teaqlEntityKey, targetEntity: Target.descriptor, ledger: source.teaqlEntityRoot)
+    throw MutationPolicyError.preflightAfterReview
   }
 
   private func checkAndFixMutation(
@@ -2278,9 +2365,11 @@ public struct UserContext: Sendable {
     // Keep invalid numbers away from policy snapshots and provider boundaries;
     // do not publish a rejected Fix back into a caller's mutation ledger.
     let invalidFields = Set(validated.values.compactMap { name, value -> String? in
-      guard case .double(let number) = value, !number.isFinite else { return nil }
-      let property = originalEntity.property(named: name)
-      return property?.modelName ?? property?.name ?? name
+      if case .double(let number) = value, !number.isFinite {
+        let property = originalEntity.property(named: name)
+        return property?.modelName ?? property?.name ?? name
+      }
+      return nil
     })
     if !invalidFields.isEmpty {
       violations.append(contentsOf: invalidFields.sorted().map {

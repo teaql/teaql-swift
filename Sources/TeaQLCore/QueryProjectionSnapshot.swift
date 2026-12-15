@@ -22,10 +22,10 @@ public struct QueryProjectionSnapshot: Sendable, Encodable {
   }
 
   public func get(_ alias: String) throws -> TeaQLValue {
-    guard let value = values[alias] else {
-      throw QueryProjectionNotLoaded(alias: alias)
+    if let value = values[alias] {
+      return value
     }
-    return value
+    throw QueryProjectionNotLoaded(alias: alias)
   }
 }
 

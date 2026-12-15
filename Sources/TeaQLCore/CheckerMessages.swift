@@ -98,7 +98,7 @@ enum CheckerMessages {
     func warn(_ warning: CheckerMessageWarning) { if seen.insert(warning).inserted { config.services.warning(warning) } }
     return sources.map { source in
       var result = CheckerPrivacy.project(source,runtime:runtime,owner:owner,scope:combined)
-      guard automatic(source) else { return result }
+      if !(automatic(source)) { return result }
       let model = origin != nil ? config.services.model : source.naturalPresentation?.snapshot.model ?? config.services.model
       let resolved = origin ?? source.naturalPresentation?.snapshot.origin
       let snapshot = (try? CheckerMessagePresentation(model:model,origin:resolved,location:source.location))
@@ -107,16 +107,22 @@ enum CheckerMessages {
       var plan = source.naturalPresentation?.plan?.projected(project)
       let output: CheckerMessageOutput
       do {
-        if plan == nil {
+        func renderMessage() throws -> CheckerMessageOutput {
+          if let plan { return plan.render(snapshot,result:result,locale:config.locale) }
           plan = CheckerMessagePlan.prepare(config,rule:rule(source.ruleID),project:project)
           let item = plan!.entries[.init(locale:config.locale,shape:snapshot.shape)]!
           if let renderer = config.services.renderer, item.legacy == nil {
             if item.generic { warn(.genericRule) }
             let rendered = try renderer(CheckerMessageRequest(presentation:snapshot,catalog:item.catalog,selection:item.selection!,arguments:arguments(result,locale:item.selection!.locale)))
-            output = CheckerMessageOutput(project(rendered.message),warnings:rendered.warnings); plan = CheckerMessagePlan(literal:output.message)
-          } else { output = plan!.render(snapshot,result:result,locale:config.locale) }
-        } else { output = plan!.render(snapshot,result:result,locale:config.locale) }
-        guard !output.message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw CheckerMessageJSON.invalid() }
+            let renderedOutput = CheckerMessageOutput(project(rendered.message),warnings:rendered.warnings); plan = CheckerMessagePlan(literal:renderedOutput.message)
+            return renderedOutput
+          }
+          return plan!.render(snapshot,result:result,locale:config.locale)
+        }
+        output = try renderMessage()
+        if output.message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+          throw CheckerMessageJSON.invalid()
+        }
       } catch {
         warn(.renderFallback)
         let fallback = snapshot.render(catalog:.builtin,selection:CheckerMessageCatalog.builtin.select(config.locale,rule:"checker.invalid",shape:snapshot.shape),arguments:[:])

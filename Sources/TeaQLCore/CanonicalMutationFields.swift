@@ -4,7 +4,7 @@ package enum CanonicalMutationFields {
   package static func validate(_ values: TeaQLRecord, entity: EntityDescriptor) throws {
     let canonical = Set(entity.properties.map { $0.modelName ?? $0.name })
     let violations = values.keys.sorted().compactMap { field -> CheckResult? in
-      guard !canonical.contains(field) else { return nil }
+      if canonical.contains(field) { return nil }
       let property = entity.property(named: field)
       return CheckResult(ruleID: "unknown_field",
         location: .property(property?.modelName ?? property?.name ?? field),

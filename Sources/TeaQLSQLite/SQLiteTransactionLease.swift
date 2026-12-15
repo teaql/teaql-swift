@@ -9,7 +9,9 @@ final class SQLiteTransactionAccess: @unchecked Sendable {
 
   func requireOpen() throws {
     try lock.withLock {
-      guard open else { throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended") }
+      if !open {
+        throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended")
+      }
     }
   }
 
@@ -35,7 +37,7 @@ final class SQLiteTransactionLease: UserContextTransactionLease {
   func rollback() async throws { try await service.finishUserContextTransaction(access, commit: false) }
 
   deinit {
-    guard access.needsRollback else { return }
+    if !access.needsRollback { return }
     access.close()
     let service = service
     let access = access

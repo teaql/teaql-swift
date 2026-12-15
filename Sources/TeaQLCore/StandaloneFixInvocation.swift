@@ -13,7 +13,7 @@ package final class StandaloneFixInvocation: @unchecked Sendable {
 
   package func ensureActive() throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("Standalone Fix invocation is already closed") }
+      if !active { throw TeaQLError.execution("Standalone Fix invocation is already closed") }
     }
   }
 

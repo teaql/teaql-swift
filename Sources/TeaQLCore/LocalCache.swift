@@ -40,12 +40,14 @@ public final class LocalCache: @unchecked Sendable {
     ) {
       lock.lock()
       defer { lock.unlock() }
-      guard let entry = entries[key] else { return nil }
-      if let expiresAt = entry.expiresAt, Date() >= expiresAt {
-        entries.removeValue(forKey: key)
-        return nil
+      if let entry = entries[key] {
+        if let expiresAt = entry.expiresAt, Date() >= expiresAt {
+          entries.removeValue(forKey: key)
+          return nil
+        }
+        return entry.value as? T
       }
-      return entry.value as? T
+      return nil
     }
   }
 

@@ -64,10 +64,10 @@ public struct URLSessionFederalTransport: FederalTransport {
     urlRequest.httpBody = request.body
     for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
     let (body, response) = try await session.data(for: urlRequest)
-    guard let response = response as? HTTPURLResponse else {
-      throw FederalError.invalidResponse("missing HTTP response")
+    if let response = response as? HTTPURLResponse {
+      return FederalHTTPResponse(status: response.statusCode, body: body)
     }
-    return FederalHTTPResponse(status: response.statusCode, body: body)
+    throw FederalError.invalidResponse("missing HTTP response")
   }
 }
 
@@ -188,8 +188,14 @@ public struct TeaQLFederalClient: Sendable {
       "purposeText": .string(purpose),
     ]
     let filters = try query.filters.map(encodeExpression)
-    if filters.count == 1 { payload["filterCondition"] = filters[0] }
-    else if !filters.isEmpty { payload["filterCondition"] = .object(["$and": .array(filters)]) }
+    func attachFilters() {
+      if filters.count == 1 {
+        payload["filterCondition"] = filters[0]
+        return
+      }
+      if !filters.isEmpty { payload["filterCondition"] = .object(["$and": .array(filters)]) }
+    }
+    attachFilters()
     if let limit = query.limit { payload["limitValue"] = .int(Int64(limit)) }
     if let offset = query.offset { payload["offsetValue"] = .int(Int64(offset)) }
     return try await runtimeTelemetry.withOperation(
@@ -238,7 +244,7 @@ public struct TeaQLFederalClient: Sendable {
       body: try JSONEncoder().encode(payload)
     )
     let response = try await transport.send(request)
-    guard (200..<300).contains(response.status) else {
+    if !((200..<300).contains(response.status)) {
       let message = String(data: response.body, encoding: .utf8) ?? "non-text response"
       throw FederalError.transport(status: response.status, message: message)
     }
@@ -266,9 +272,11 @@ public struct TeaQLFederalClient: Sendable {
   }
 
   private func nonBlank(_ value: String?) -> String? {
-    guard let value else { return nil }
-    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
+    if let value {
+      let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    return nil
   }
 
   private func actionName(_ kind: MutationKind) -> String {

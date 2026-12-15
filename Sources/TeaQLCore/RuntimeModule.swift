@@ -65,33 +65,46 @@ public struct TeaQLRuntime: Sendable {
     for descriptor in module.entities { try ModeledInteger32.validateMetadata(descriptor) }
     let available = Dictionary(module.entities.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
     for (entity, fields) in module.contextFixFields {
-      guard let descriptor = available[entity] ?? descriptorsByName[entity] else { throw TeaQLError.execution("Context Fix requires a modeled entity") }
-      for (field, declaration) in fields {
-        guard let property = descriptor.property(named: field), field == (property.modelName ?? property.name), !property.isID, !property.isVersion,
-          declaration.create != nil || declaration.update != nil,
-          declaration.create.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
-          declaration.update.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
-          property.createFunction == nil || property.createFunction == declaration.create,
-          property.updateFunction == nil || property.updateFunction == declaration.update else {
+      if let descriptor = available[entity] ?? descriptorsByName[entity] {
+        for (field, declaration) in fields {
+          if let property = descriptor.property(named: field),
+            field == (property.modelName ?? property.name),
+            !property.isID,
+            !property.isVersion,
+            declaration.create != nil || declaration.update != nil,
+            declaration.create.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
+            declaration.update.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true,
+            property.createFunction == nil || property.createFunction == declaration.create,
+            property.updateFunction == nil || property.updateFunction == declaration.update {
+            continue
+          }
           throw TeaQLError.execution("Context Fix requires canonical non-identity fields and consistent functions")
         }
+        continue
       }
+      throw TeaQLError.execution("Context Fix requires a modeled entity")
     }
     for (name, fields) in module.contextRootFields {
-      guard let entity = available[name] ?? descriptorsByName[name], !fields.isEmpty else {
-        throw TeaQLError.execution("Invalid context-root metadata for \(name)")
-      }
-      for (field, target) in fields {
-        guard let property = entity.property(named: field), field == (property.modelName ?? property.name),
-          property.isRelation, !property.isID, !property.isVersion,
-          property.type == .int || property.type == .uint,
-          property.referencedEntity == target, available[target] != nil || descriptorsByName[target] != nil else {
+      if let entity = available[name] ?? descriptorsByName[name], !fields.isEmpty {
+        for (field, target) in fields {
+          if let property = entity.property(named: field),
+            field == (property.modelName ?? property.name),
+            property.isRelation,
+            !property.isID,
+            !property.isVersion,
+            property.type == .int || property.type == .uint,
+            property.referencedEntity == target,
+            available[target] != nil || descriptorsByName[target] != nil {
+            continue
+          }
           throw TeaQLError.execution("Invalid context-root metadata for \(name).\(field)")
         }
+        if let existing = managedRootsByName[name], existing != fields {
+          throw TeaQLError.execution("Conflicting context-root metadata for \(name)")
+        }
+        continue
       }
-      if let existing = managedRootsByName[name], existing != fields {
-        throw TeaQLError.execution("Conflicting context-root metadata for \(name)")
-      }
+      throw TeaQLError.execution("Invalid context-root metadata for \(name)")
     }
     for descriptor in module.entities {
       if let existing = descriptorsByName[descriptor.name], existing != descriptor {

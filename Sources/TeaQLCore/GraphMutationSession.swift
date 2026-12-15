@@ -38,7 +38,7 @@ public final class TraceScopeToken: Sendable {
   }
 
   public func assigning(_ originalKey: EntityKey, to savedKey: EntityKey) throws -> TraceScopeToken {
-    guard node.name == originalKey.entity, node.entityID == originalKey.id else { return self }
+    if node.name != originalKey.entity || node.entityID != originalKey.id { return self }
     return try TraceScopeToken(parent: parent, key: savedKey, reason: node.comment, owner: owner)
   }
 }
@@ -90,7 +90,7 @@ public final class GraphMutationSession: @unchecked Sendable {
 
   package func ensureActive() throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("Graph Mutation Session is already closed") }
+      if !active { throw TeaQLError.execution("Graph Mutation Session is already closed") }
     }
   }
 
@@ -109,7 +109,7 @@ public final class GraphMutationSession: @unchecked Sendable {
   package func requireProviderAccess() throws {
     try ensureActive()
     try lock.withLock {
-      guard !preparing else { throw TeaQLError.execution("GRAPH_PREPARATION_CANNOT_ACCESS_PROVIDER") }
+      if preparing { throw TeaQLError.execution("GRAPH_PREPARATION_CANNOT_ACCESS_PROVIDER") }
     }
   }
 
@@ -120,7 +120,7 @@ public final class GraphMutationSession: @unchecked Sendable {
     _ entity: E, phase: GraphMutationTraversal
   ) throws -> Bool {
     try lock.withLock {
-      guard active, preparing == (phase == .preflight) else {
+      if !active || !(preparing == (phase == .preflight)) {
         throw TeaQLError.execution("GRAPH_TRAVERSAL_OUTSIDE_PHASE")
       }
       let ledger = entity.teaqlEntityRoot, key = entity.teaqlEntityKey
@@ -130,8 +130,9 @@ public final class GraphMutationSession: @unchecked Sendable {
       let identity = VisitKey(ledger: ObjectIdentifier(ledger), entity: key)
       let values = pendingMutationRecord(entity, rooted: entity)
       if let prior = visits[phase]?[identity] {
-        guard prior.descriptor == E.descriptor, prior.version == entity.version,
-          sameMutationRecord(prior.values, values) else {
+        if prior.descriptor != E.descriptor ||
+          prior.version != entity.version ||
+          !(sameMutationRecord(prior.values, values)) {
           throw MutationPolicyError.operationOutsideReviewedPlan
         }
         return false
@@ -146,18 +147,21 @@ public final class GraphMutationSession: @unchecked Sendable {
   /// UserContext or on a generated entity and cannot authorize another write.
   package func recordPersisted(_ mutation: Mutation, result: MutationResult, sourceKey: EntityKey?, sourceLedger: EntityRoot? = nil) throws {
     try lock.withLock {
-      guard active && !preparing else { throw TeaQLError.execution("GRAPH_READBACK_OUTSIDE_EXECUTION") }
-      guard result.affectedRows > 0, let record = result.persistedRecord else { return }
-      try preparedMutations.recordAssignedID(mutation, result: result, ledger: sourceLedger, source: sourceKey)
-      let property = mutation.entity.idProperty
-      let aliases = property.map { [$0.name, $0.modelName ?? $0.name, $0.column] } ?? ["id"]
-      let id = aliases.lazy.compactMap({ record[$0] }).first
-        ?? result.generatedValues["id"] ?? mutation.id
-      if let sourceKey, sourceKey.entity != mutation.entity.name {
-        throw TeaQLError.execution("GRAPH_READBACK_ENTITY_MISMATCH")
+      if !(active && !preparing) { throw TeaQLError.execution("GRAPH_READBACK_OUTSIDE_EXECUTION") }
+      if result.affectedRows > 0, let record = result.persistedRecord {
+        try preparedMutations.recordAssignedID(mutation, result: result, ledger: sourceLedger, source: sourceKey)
+        let property = mutation.entity.idProperty
+        let aliases = property.map { [$0.name, $0.modelName ?? $0.name, $0.column] } ?? ["id"]
+        let id = aliases.lazy.compactMap({ record[$0] }).first
+          ?? result.generatedValues["id"] ?? mutation.id
+        if let sourceKey, sourceKey.entity != mutation.entity.name {
+          throw TeaQLError.execution("GRAPH_READBACK_ENTITY_MISMATCH")
+        }
+        if let id { persistedRecords[EntityKey(entity: mutation.entity.name, id: id)] = record }
+        if let sourceKey { persistedRecords[sourceKey] = record }
+        return
       }
-      if let id { persistedRecords[EntityKey(entity: mutation.entity.name, id: id)] = record }
-      if let sourceKey { persistedRecords[sourceKey] = record }
+      return
     }
   }
 
@@ -166,18 +170,24 @@ public final class GraphMutationSession: @unchecked Sendable {
   }
 
   package func trackProvenance(_ guardForReplay: TransactionReplayGuard?) {
-    guard let guardForReplay else { return }
-    lock.withLock { replayGuards[ObjectIdentifier(guardForReplay)] = guardForReplay }
+    if let guardForReplay {
+      lock.withLock { replayGuards[ObjectIdentifier(guardForReplay)] = guardForReplay }
+      return
+    }
+    return
   }
 
   package func trackReadback(_ ledger: EntityRoot?) {
-    guard let ledger else { return }
-    lock.withLock { readbackLedgers.append(ledger) }
+    if let ledger {
+      lock.withLock { readbackLedgers.append(ledger) }
+      return
+    }
+    return
   }
 
   @_spi(Generated) public func readback() throws -> GraphReadback {
     try lock.withLock {
-      guard active && !preparing else { throw TeaQLError.execution("GRAPH_READBACK_OUTSIDE_EXECUTION") }
+      if !(active && !preparing) { throw TeaQLError.execution("GRAPH_READBACK_OUTSIDE_EXECUTION") }
       let readback = GraphReadback(records: persistedRecords)
       if !persistedRecords.isEmpty { readbackLedgers.append(readback.root) }
       return readback
@@ -187,24 +197,28 @@ public final class GraphMutationSession: @unchecked Sendable {
   public func scope(key: EntityKey, localReason: String? = nil,
                     parent: TraceScopeToken? = nil) throws -> TraceScopeToken {
     try ensureActive()
-    guard let parent else { return try TraceScopeToken(parent: nil, key: key, reason: intent.comment, owner: id) }
-    guard parent.owner == id else {
-      throw TeaQLError.execution("Trace scope belongs to a different Graph Mutation Session")
+    if let parent {
+      if parent.owner != id {
+        throw TeaQLError.execution("Trace scope belongs to a different Graph Mutation Session")
+      }
+      if let localReason, (try? MutationIntent(comment: localReason)) != nil {
+        return try TraceScopeToken(parent: parent, key: key, reason: localReason, owner: id)
+      }
+      return parent
     }
-    guard let localReason, (try? MutationIntent(comment: localReason)) != nil else { return parent }
-    return try TraceScopeToken(parent: parent, key: key, reason: localReason, owner: id)
+    return try TraceScopeToken(parent: nil, key: key, reason: intent.comment, owner: id)
   }
 
   public func afterCommit(_ action: @escaping @Sendable () throws -> Void) throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("Graph Mutation Session is already closed") }
+      if !active { throw TeaQLError.execution("Graph Mutation Session is already closed") }
       commitActions.append(action)
     }
   }
 
   public func afterRollback(_ action: @escaping @Sendable () throws -> Void) throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("Graph Mutation Session is already closed") }
+      if !active { throw TeaQLError.execution("Graph Mutation Session is already closed") }
       rollbackActions.append(action)
     }
   }
@@ -216,7 +230,7 @@ public final class GraphMutationSession: @unchecked Sendable {
   }
   package func bufferAudit(_ event: AuditEvent, values: [TeaQLValue]) throws {
     try lock.withLock {
-      guard active else { throw TeaQLError.execution("Graph Mutation Session is already closed") }
+      if !active { throw TeaQLError.execution("Graph Mutation Session is already closed") }
       auditEvents.append((event, values)); privacyValues.append(contentsOf: values)
     }
   }

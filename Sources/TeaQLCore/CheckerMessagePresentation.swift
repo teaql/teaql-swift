@@ -5,7 +5,7 @@ public struct CheckerLengthMeasurement: Sendable {
   public let count: Int
   public let unit: CheckerLengthUnit
   public init(_ count: Int, unit: CheckerLengthUnit) throws {
-    guard count >= 0 else { throw CheckerMessageResourceError.invalid }; self.count = count; self.unit = unit
+    if !(count >= 0) { throw CheckerMessageResourceError.invalid }; self.count = count; self.unit = unit
   }
 }
 
@@ -61,12 +61,15 @@ enum CheckerMessageWords {
     })).trimmingCharacters(in: .whitespacesAndNewlines)
   }
   static func labels(_ raw: Any?) throws -> [TeaQLLocale: String] {
-    guard let raw else { return [:] }; var values: [TeaQLLocale: String] = [:]
-    for (code, text) in try CheckerMessageJSON.object(raw) {
-      let locale = try TeaQLLocale.parse(code); guard values[locale] == nil else { throw CheckerMessageJSON.invalid() }
-      values[locale] = try CheckerMessageJSON.text(text)
+    if let raw {
+      var values: [TeaQLLocale: String] = [:]
+      for (code, text) in try CheckerMessageJSON.object(raw) {
+        let locale = try TeaQLLocale.parse(code); if !(values[locale] == nil) { throw CheckerMessageJSON.invalid() }
+        values[locale] = try CheckerMessageJSON.text(text)
+      }
+      return values
     }
-    return values
+    return [:]
   }
 }
 
@@ -83,30 +86,46 @@ public final class CheckerPresentationModel: Sendable {
   public convenience init(data: Data) throws {
     let root = try CheckerMessageJSON.parse(data)
     _ = try CheckerMessageJSON.object(root, allowed: ["schema","revision","entities","currentObject"])
-    guard root["schema"] as? String == "teaql.checker-model/v1" else { throw CheckerMessageJSON.invalid() }
+    if !(root["schema"] as? String == "teaql.checker-model/v1") {
+      throw CheckerMessageJSON.invalid()
+    }
     var entities: [String: CheckerMessageEntity] = [:]
     for (identity, raw) in try CheckerMessageJSON.object(root["entities"]) {
       _ = try CheckerMessageJSON.text(identity); let entity = try CheckerMessageJSON.object(raw, allowed: ["labels","fields"])
-      guard let rawFields = entity["fields"] as? [Any] else { throw CheckerMessageJSON.invalid() }
-      var fields: [String: CheckerMessageField] = [:]
-      for rawField in rawFields {
-        let field = try CheckerMessageJSON.object(rawField, allowed: ["name","targetType","labels","classifiers","aliases"])
-        let name = try CheckerMessageJSON.text(field["name"])
-        let target = try field["targetType"].map { try CheckerMessageJSON.text($0) }
-        let descriptor = CheckerMessageField(name: name, target: target, labels: try CheckerMessageWords.labels(field["labels"]), classifiers: try CheckerMessageWords.labels(field["classifiers"]))
-        let aliases: [String]
-        if let rawAliases = field["aliases"] { guard let strings = rawAliases as? [String] else { throw CheckerMessageJSON.invalid() }; aliases = strings } else { aliases = [] }
-        for alias in [name]+aliases { _ = try CheckerMessageJSON.text(alias); guard fields[alias] == nil else { throw CheckerMessageJSON.invalid() }; fields[alias] = descriptor }
+      if let rawFields = entity["fields"] as? [Any] {
+        var fields: [String: CheckerMessageField] = [:]
+        for rawField in rawFields {
+          let field = try CheckerMessageJSON.object(rawField, allowed: ["name","targetType","labels","classifiers","aliases"])
+          let name = try CheckerMessageJSON.text(field["name"])
+          let target = try field["targetType"].map { try CheckerMessageJSON.text($0) }
+          let descriptor = CheckerMessageField(name: name, target: target, labels: try CheckerMessageWords.labels(field["labels"]), classifiers: try CheckerMessageWords.labels(field["classifiers"]))
+          let aliases: [String]
+          func parseAliases() throws -> [String] {
+            if let rawAliases = field["aliases"] {
+              switch rawAliases as? [String] {
+                      case let strings?:
+              return strings
+                      default:
+              throw CheckerMessageJSON.invalid()
+                      }
+            }
+            return []
+          }
+          aliases = try parseAliases()
+          for alias in [name]+aliases { _ = try CheckerMessageJSON.text(alias); if !(fields[alias] == nil) { throw CheckerMessageJSON.invalid() }; fields[alias] = descriptor }
+        }
+        entities[identity] = CheckerMessageEntity(labels: try CheckerMessageWords.labels(entity["labels"]), fields: fields)
+        continue
       }
-      entities[identity] = CheckerMessageEntity(labels: try CheckerMessageWords.labels(entity["labels"]), fields: fields)
+      throw CheckerMessageJSON.invalid()
     }
     var current = Self.empty.currentObject; current.merge(try CheckerMessageWords.labels(root["currentObject"])) { _,new in new }
     self.init(revision: try CheckerMessageJSON.text(root["revision"]), entities: entities, currentObject: current)
   }
   public func merging(_ other: CheckerPresentationModel) throws -> CheckerPresentationModel {
     if self === Self.empty { return other }; if other === Self.empty || self === other { return self }
-    guard currentObject == other.currentObject else { throw CheckerMessageJSON.invalid() }; var combined = entities
-    for (key, value) in other.entities { guard combined[key] == nil || combined[key] == value else { throw CheckerMessageJSON.invalid() }; combined[key] = value }
+    if currentObject != other.currentObject { throw CheckerMessageJSON.invalid() }; var combined = entities
+    for (key, value) in other.entities { if !(combined[key] == nil || combined[key] == value) { throw CheckerMessageJSON.invalid() }; combined[key] = value }
     return combined == entities ? self : CheckerPresentationModel(revision: revision+"+"+other.revision, entities: combined, currentObject: currentObject)
   }
 }
@@ -126,7 +145,7 @@ public struct CheckerMessagePresentation: Sendable {
         let field = entity?.fields[identity]; entity = field?.target.flatMap { model.entities[$0] }
         steps.append(Step(identity: identity, field: field, indices: []))
       case .index(let index):
-        guard index >= 0 else { throw CheckerMessageJSON.invalid() }
+        if !(index >= 0) { throw CheckerMessageJSON.invalid() }
         if steps.isEmpty { steps.append(Step(identity: nil, field: nil, indices: [])); unusual = true }
         steps[steps.count-1].indices.append(index); unusual = unusual || steps.last!.indices.count > 1
       }
@@ -153,11 +172,14 @@ public struct CheckerMessagePresentation: Sendable {
     let ownerCount = steps.count - (leaf?.identity != nil && leaf?.indices.isEmpty == true ? 1 : 0)
     for step in steps.prefix(ownerCount) {
       let relation = step.identity != nil ? fieldLabel(step) : root
-      if step.indices.isEmpty { owners.append(catalog.reference(locale,label:relation)) }
-      else { for (offset,index) in step.indices.enumerated() {
-        let classifier = step.field?.classifiers[locale] ?? ([TeaQLLocale.zhCN,.zhTW].contains(locale) ? "项" : "")
-        owners.append(catalog.item(locale,label:offset == 0 ? relation : current,index:index,classifier:CheckerMessageWords.sanitize(classifier)))
-      } }
+      if step.indices.isEmpty {
+        owners.append(catalog.reference(locale,label:relation))
+        continue
+      }
+      for (offset,index) in step.indices.enumerated() {
+      let classifier = step.field?.classifiers[locale] ?? ([TeaQLLocale.zhCN,.zhTW].contains(locale) ? "项" : "")
+      owners.append(catalog.item(locale,label:offset == 0 ? relation : current,index:index,classifier:CheckerMessageWords.sanitize(classifier)))
+            }
     }
     arguments["object"] = owners.first ?? root; arguments["objectPath"] = owners.isEmpty ? root : owners.joined(separator:catalog.separator(locale))
     return CheckerMessageOutput(selection.render(arguments),warnings:Array(warnings))

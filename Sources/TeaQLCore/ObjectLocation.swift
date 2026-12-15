@@ -57,8 +57,10 @@ public struct ObjectLocation: Sendable, Hashable, CustomStringConvertible {
   fileprivate static func lowerCamel(_ name: String) -> String {
     let parts = name.split(separator: "_", omittingEmptySubsequences: false).map(String.init)
     return (parts.first ?? "") + parts.dropFirst().map {
-      guard let first = $0.first else { return "" }
-      return first.uppercased() + $0.dropFirst()
+      if let first = $0.first {
+        return first.uppercased() + $0.dropFirst()
+      }
+      return ""
     }.joined()
   }
 

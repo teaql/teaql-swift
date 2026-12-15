@@ -7,9 +7,11 @@ import TeaQLSQL
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 private func sqliteText(_ pointer: UnsafeRawPointer?, count: Int32) -> String? {
-  guard let pointer, count >= 0 else { return nil }
-  return String(bytes: UnsafeBufferPointer(
-    start: pointer.assumingMemoryBound(to: UInt8.self), count: Int(count)), encoding: .utf8)
+  if let pointer, count >= 0 {
+    return String(bytes: UnsafeBufferPointer(
+      start: pointer.assumingMemoryBound(to: UInt8.self), count: Int(count)), encoding: .utf8)
+  }
+  return nil
 }
 
 private final class SQLiteDecimalAccumulator {
@@ -21,30 +23,34 @@ private func decimalFunctionError(_ context: OpaquePointer?, _ message: String) 
 }
 
 private func sqliteCompatibleSoundex(_ input: String?) -> String {
-  guard let input else { return "?000" }
-  let letters = input.uppercased().utf8.filter { $0 >= 65 && $0 <= 90 }
-  guard let first = letters.first else { return "?000" }
-  func code(_ byte: UInt8) -> UInt8 {
-    switch byte {
-    case 66, 70, 80, 86: 1
-    case 67, 71, 74, 75, 81, 83, 88, 90: 2
-    case 68, 84: 3
-    case 76: 4
-    case 77, 78: 5
-    case 82: 6
-    default: 0
+  if let input {
+    let letters = input.uppercased().utf8.filter { $0 >= 65 && $0 <= 90 }
+    if let first = letters.first {
+      func code(_ byte: UInt8) -> UInt8 {
+        switch byte {
+        case 66, 70, 80, 86: 1
+        case 67, 71, 74, 75, 81, 83, 88, 90: 2
+        case 68, 84: 3
+        case 76: 4
+        case 77, 78: 5
+        case 82: 6
+        default: 0
+        }
+      }
+      var bytes: [UInt8] = [first]
+      var previous = code(first)
+      for letter in letters.dropFirst() {
+        let current = code(letter)
+        if current != 0 && current != previous { bytes.append(48 + current) }
+        if bytes.count == 4 { break }
+        previous = current
+      }
+      while bytes.count < 4 { bytes.append(48) }
+      return String(decoding: bytes, as: UTF8.self)
     }
+    return "?000"
   }
-  var bytes: [UInt8] = [first]
-  var previous = code(first)
-  for letter in letters.dropFirst() {
-    let current = code(letter)
-    if current != 0 && current != previous { bytes.append(48 + current) }
-    if bytes.count == 4 { break }
-    previous = current
-  }
-  while bytes.count < 4 { bytes.append(48) }
-  return String(decoding: bytes, as: UTF8.self)
+  return "?000"
 }
 
 public enum SQLiteError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -83,14 +89,14 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   }
 
   private func requireUsableConnection() throws {
-    guard !connectionInvalidated else {
+    if connectionInvalidated {
       throw TeaQLError.execution("SQLite connection was invalidated after an unconfirmed transaction")
     }
   }
 
   private func requireOwner(_ access: SQLiteTransactionAccess) throws {
     try access.requireOpen()
-    guard contextTransactionOwner == access.id else {
+    if contextTransactionOwner != access.id {
       throw TeaQLError.execution("TRANSACTION_CONTEXT_EXPIRED: the transaction callback has ended")
     }
     try Task.checkCancellation()
@@ -101,15 +107,16 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     let existed = FileManager.default.fileExists(atPath: path)
     var handle: OpaquePointer?
     let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
-    guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let handle else {
-      let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
-      if let handle { sqlite3_close(handle) }
-      throw SQLiteError.open(message)
+    if sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let handle {
+      self.handle = SQLiteHandle(handle)
+      sqlite3_busy_timeout(handle, 5_000)
+      try Self.registerDecimalFunctions(handle)
+      if !existed { print("TeaQL SQLite: database not found; created \(path)") }
+      return
     }
-    self.handle = SQLiteHandle(handle)
-    sqlite3_busy_timeout(handle, 5_000)
-    try Self.registerDecimalFunctions(handle)
-    if !existed { print("TeaQL SQLite: database not found; created \(path)") }
+    let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
+    if let handle { sqlite3_close(handle) }
+    throw SQLiteError.open(message)
   }
 
   private static func registerDecimalFunctions(_ database: OpaquePointer) throws {
@@ -133,78 +140,89 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
         case .orderedSame: return 0
         }
       }, nil)
-    guard collationStatus == SQLITE_OK else {
+    if collationStatus != SQLITE_OK {
       throw SQLiteError.sqlite(code: collationStatus,
         message: String(cString: sqlite3_errmsg(database)), sql: nil)
     }
     let validationStatus = sqlite3_create_function_v2(
       database, "teaql_decimal_valid", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil,
       { context, count, values in
-        guard let context, count == 1, let values, let value = values[0],
+        if let context,
+          count == 1,
+          let values,
+          let value = values[0],
           sqlite3_value_type(value) == SQLITE_TEXT,
           let textPointer = sqlite3_value_text(value),
           sqlite3_value_bytes(value) <= 256,
-          let text = sqliteText(textPointer, count: sqlite3_value_bytes(value))
-        else {
-          sqlite3_result_int(context, 0)
+          let text = sqliteText(textPointer, count: sqlite3_value_bytes(value)) {
+          sqlite3_result_int(context, parseExactDecimal(text) == nil ? 0 : 1)
           return
         }
-        sqlite3_result_int(context, parseExactDecimal(text) == nil ? 0 : 1)
+        sqlite3_result_int(context, 0)
+        return
       }, nil, nil, nil)
-    guard validationStatus == SQLITE_OK else {
+    if validationStatus != SQLITE_OK {
       throw SQLiteError.sqlite(code: validationStatus,
         message: String(cString: sqlite3_errmsg(database)), sql: nil)
     }
     let aggregateStatus = sqlite3_create_function_v2(
       database, "teaql_decimal_sum", 1, SQLITE_UTF8, nil, nil,
       { context, count, values in
-        guard let context, count == 1, let values, let value = values[0] else { return }
-        if sqlite3_value_type(value) == SQLITE_NULL { return }
-        guard sqlite3_value_type(value) == SQLITE_TEXT,
-          let textPointer = sqlite3_value_text(value),
-          sqlite3_value_bytes(value) <= 256,
-          let text = sqliteText(textPointer, count: sqlite3_value_bytes(value)),
-          let next = parseExactDecimal(text)
-        else {
+        if let context, count == 1, let values, let value = values[0] {
+          if sqlite3_value_type(value) == SQLITE_NULL { return }
+          if sqlite3_value_type(value) == SQLITE_TEXT,
+            let textPointer = sqlite3_value_text(value),
+            sqlite3_value_bytes(value) <= 256,
+            let text = sqliteText(textPointer, count: sqlite3_value_bytes(value)),
+            let next = parseExactDecimal(text) {
+            if let rawSlot = sqlite3_aggregate_context(
+                      context, Int32(MemoryLayout<UnsafeMutableRawPointer?>.size)) {
+              let slot = rawSlot.assumingMemoryBound(to: UnsafeMutableRawPointer?.self)
+              if slot.pointee == nil {
+                slot.pointee = Unmanaged.passRetained(SQLiteDecimalAccumulator()).toOpaque()
+              }
+              let accumulator = Unmanaged<SQLiteDecimalAccumulator>
+                .fromOpaque(slot.pointee!).takeUnretainedValue()
+              if let current = accumulator.total {
+                var left = current
+                var right = next
+                var sum = Decimal()
+                if !(NSDecimalAdd(&sum, &left, &right, .plain) == .noError) {
+                  decimalFunctionError(context, "exact Decimal SUM exceeds supported precision")
+                  return
+                }
+                accumulator.total = sum
+                return
+              }
+              accumulator.total = next
+              return
+            }
+            sqlite3_result_error_nomem(context); return
+          }
           decimalFunctionError(context, "invalid exact Decimal input")
           return
         }
-        guard let rawSlot = sqlite3_aggregate_context(
-          context, Int32(MemoryLayout<UnsafeMutableRawPointer?>.size))
-        else { sqlite3_result_error_nomem(context); return }
-        let slot = rawSlot.assumingMemoryBound(to: UnsafeMutableRawPointer?.self)
-        if slot.pointee == nil {
-          slot.pointee = Unmanaged.passRetained(SQLiteDecimalAccumulator()).toOpaque()
-        }
-        let accumulator = Unmanaged<SQLiteDecimalAccumulator>
-          .fromOpaque(slot.pointee!).takeUnretainedValue()
-        if let current = accumulator.total {
-          var left = current
-          var right = next
-          var sum = Decimal()
-          guard NSDecimalAdd(&sum, &left, &right, .plain) == .noError else {
-            decimalFunctionError(context, "exact Decimal SUM exceeds supported precision")
-            return
-          }
-          accumulator.total = sum
-        } else {
-          accumulator.total = next
-        }
+        return
       },
       { context in
-        guard let context,
-          let rawSlot = sqlite3_aggregate_context(context, 0)
-        else { sqlite3_result_null(context); return }
-        let slot = rawSlot.assumingMemoryBound(to: UnsafeMutableRawPointer?.self)
-        guard let pointer = slot.pointee else { sqlite3_result_null(context); return }
-        slot.pointee = nil
-        let accumulator = Unmanaged<SQLiteDecimalAccumulator>.fromOpaque(pointer).takeRetainedValue()
-        guard let total = accumulator.total else { sqlite3_result_null(context); return }
-        String(describing: total).withCString {
-          sqlite3_result_text(context, $0, -1, sqliteTransient)
+        if let context, let rawSlot = sqlite3_aggregate_context(context, 0) {
+          let slot = rawSlot.assumingMemoryBound(to: UnsafeMutableRawPointer?.self)
+          if let pointer = slot.pointee {
+            slot.pointee = nil
+            let accumulator = Unmanaged<SQLiteDecimalAccumulator>.fromOpaque(pointer).takeRetainedValue()
+            if let total = accumulator.total {
+              String(describing: total).withCString {
+                sqlite3_result_text(context, $0, -1, sqliteTransient)
+              }
+              return
+            }
+            sqlite3_result_null(context); return
+          }
+          sqlite3_result_null(context); return
         }
+        sqlite3_result_null(context); return
       }, nil)
-    guard aggregateStatus == SQLITE_OK else {
+    if aggregateStatus != SQLITE_OK {
       throw SQLiteError.sqlite(code: aggregateStatus,
         message: String(cString: sqlite3_errmsg(database)), sql: nil)
     }
@@ -254,48 +272,50 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
       let count = try scalarInt64(
         "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ? AND upper(type) = 'DECIMAL_TEXT'",
         parameters: [.string(entity.table), .string(property.column)])
-      guard count == 1 else {
+      if count != 1 {
         throw TeaQLError.execution(
           "SQLite Decimal column \(entity.table).\(property.column) uses a legacy or missing schema; explicitly migrate exact Decimal storage before retrying")
       }
       let explain = "EXPLAIN SELECT 1 FROM \(quote(entity.table)) NOT INDEXED WHERE \(quote(property.column)) = ?"
       var statement: OpaquePointer?
-      guard sqlite3_prepare_v2(database, explain, -1, &statement, nil) == SQLITE_OK,
-        let statement
-      else { throw currentError(sql: explain) }
-      defer { sqlite3_finalize(statement) }
-      var correctCollation = false
-      while sqlite3_step(statement) == SQLITE_ROW {
-        guard let opcodePointer = sqlite3_column_text(statement, 1),
-          let p4Pointer = sqlite3_column_text(statement, 5)
-        else { continue }
-        let opcode = String(cString: opcodePointer)
-        let p4 = String(cString: p4Pointer)
-        if (opcode == "Eq" || opcode == "Ne") && p4.hasPrefix("TEAQL_DECIMAL") {
-          correctCollation = true
+      if sqlite3_prepare_v2(database, explain, -1, &statement, nil) == SQLITE_OK, let statement {
+        defer { sqlite3_finalize(statement) }
+        var correctCollation = false
+        while sqlite3_step(statement) == SQLITE_ROW {
+          if let opcodePointer = sqlite3_column_text(statement, 1), let p4Pointer = sqlite3_column_text(statement, 5) {
+            let opcode = String(cString: opcodePointer)
+            let p4 = String(cString: p4Pointer)
+            if (opcode == "Eq" || opcode == "Ne") && p4.hasPrefix("TEAQL_DECIMAL") {
+              correctCollation = true
+            }
+            continue
+          }
+          continue
         }
+        if !correctCollation {
+          throw TeaQLError.execution(
+            "SQLite Decimal column \(entity.table).\(property.column) lacks TEAQL_DECIMAL collation; explicitly migrate before retrying")
+        }
+        let ddlQuery = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
+        var ddlStatement: OpaquePointer?
+        if sqlite3_prepare_v2(database, ddlQuery, -1, &ddlStatement, nil) == SQLITE_OK, let ddlStatement {
+          defer { sqlite3_finalize(ddlStatement) }
+          try bind([.string(entity.table)], to: ddlStatement)
+          if sqlite3_step(ddlStatement) == SQLITE_ROW, let ddlPointer = sqlite3_column_text(ddlStatement, 0) {
+            let ddl = String(cString: ddlPointer)
+            let column = quote(property.column)
+            let requiredCheck = "CHECK (\(column) IS NULL OR teaql_decimal_valid(\(column)))"
+            if !(sqliteDDLCode(ddl).contains(requiredCheck)) {
+              throw TeaQLError.execution(
+                "SQLite Decimal column \(entity.table).\(property.column) lacks exact-value validation; explicitly migrate before retrying")
+            }
+            continue
+          }
+          throw currentError(sql: ddlQuery)
+        }
+        throw currentError(sql: ddlQuery)
       }
-      guard correctCollation else {
-        throw TeaQLError.execution(
-          "SQLite Decimal column \(entity.table).\(property.column) lacks TEAQL_DECIMAL collation; explicitly migrate before retrying")
-      }
-      let ddlQuery = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?"
-      var ddlStatement: OpaquePointer?
-      guard sqlite3_prepare_v2(database, ddlQuery, -1, &ddlStatement, nil) == SQLITE_OK,
-        let ddlStatement
-      else { throw currentError(sql: ddlQuery) }
-      defer { sqlite3_finalize(ddlStatement) }
-      try bind([.string(entity.table)], to: ddlStatement)
-      guard sqlite3_step(ddlStatement) == SQLITE_ROW,
-        let ddlPointer = sqlite3_column_text(ddlStatement, 0)
-      else { throw currentError(sql: ddlQuery) }
-      let ddl = String(cString: ddlPointer)
-      let column = quote(property.column)
-      let requiredCheck = "CHECK (\(column) IS NULL OR teaql_decimal_valid(\(column)))"
-      guard sqliteDDLCode(ddl).contains(requiredCheck) else {
-        throw TeaQLError.execution(
-          "SQLite Decimal column \(entity.table).\(property.column) lacks exact-value validation; explicitly migrate before retrying")
-      }
+      throw currentError(sql: explain)
     }
   }
 
@@ -311,13 +331,16 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     let status = sqlite3_create_function_v2(
       database, "soundex", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil,
       { context, count, values in
-        guard let context, count == 1, let values, let value = values[0] else { return }
-        let input = sqlite3_value_type(value) == SQLITE_NULL
-          ? nil : sqliteText(sqlite3_value_text(value), count: sqlite3_value_bytes(value))
-        let encoded = sqliteCompatibleSoundex(input)
-        encoded.withCString { sqlite3_result_text(context, $0, -1, sqliteTransient) }
+        if let context, count == 1, let values, let value = values[0] {
+          let input = sqlite3_value_type(value) == SQLITE_NULL
+            ? nil : sqliteText(sqlite3_value_text(value), count: sqlite3_value_bytes(value))
+          let encoded = sqliteCompatibleSoundex(input)
+          encoded.withCString { sqlite3_result_text(context, $0, -1, sqliteTransient) }
+          return
+        }
+        return
       }, nil, nil, nil)
-    guard status == SQLITE_OK else {
+    if status != SQLITE_OK {
       throw SQLiteError.sqlite(code: status, message: String(cString: sqlite3_errmsg(database)), sql: nil)
     }
   }
@@ -330,15 +353,15 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
 
   private func reserveID(for entity: String) throws -> Int64 {
     try Task.checkCancellation()
-    guard !entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    if entity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       throw InternalIDError.invalidEntityName
     }
-    guard !graphTransactionActive else { throw InternalIDError.activeGraph }
+    if graphTransactionActive { throw InternalIDError.activeGraph }
     try executeSQL("BEGIN IMMEDIATE")
     do {
       try executeSQL("CREATE TABLE IF NOT EXISTS teaql_id_space (type_name TEXT NOT NULL PRIMARY KEY, current_level INTEGER NOT NULL)")
       let id = try allocateID(typeName: entity)
-      guard id > 0 else { throw InternalIDError.invalidValue(id) }
+      if !(id > 0) { throw InternalIDError.invalidValue(id) }
       try Task.checkCancellation()
       try executeSQL("COMMIT")
       return id
@@ -355,7 +378,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   }
 
   private func ensureIDFloorUnleased(typeName: String, floor: Int64) throws {
-    guard floor >= 0 else {
+    if !(floor >= 0) {
       throw TeaQLError.execution("Invalid ID space floor \(floor) for \(typeName)")
     }
     if graphTransactionActive {
@@ -376,16 +399,16 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     try executeSQL(
       "CREATE TABLE IF NOT EXISTS teaql_id_space (type_name TEXT NOT NULL PRIMARY KEY, current_level INTEGER NOT NULL)")
     for attempt in 1...100 {
-      if let current = try scalarInt64(
-        "SELECT current_level FROM teaql_id_space WHERE type_name = ?",
-        parameters: [.string(typeName)])
-      {
+      switch try scalarInt64(
+              "SELECT current_level FROM teaql_id_space WHERE type_name = ?",
+              parameters: [.string(typeName)]) {
+      case let current?:
         if current >= floor { return }
         try run(
           "UPDATE teaql_id_space SET current_level = ? WHERE type_name = ? AND current_level = ?",
           parameters: [.int(floor), .string(typeName), .int(current)])
         if sqlite3_changes(database) == 1 { return }
-      } else {
+      default:
         do {
           try run(
             "INSERT INTO teaql_id_space(type_name, current_level) VALUES (?, ?)",
@@ -500,15 +523,15 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     }
     do {
       var prepared: OpaquePointer?
-      guard sqlite3_prepare_v2(database, compiled.sql, -1, &prepared, nil) == SQLITE_OK,
-        let statement = prepared
-      else { throw currentError(sql: compiled.sql) }
-      defer { sqlite3_finalize(statement) }
-      try bind(compiled.parameters, to: statement)
-      guard sqlite3_step(statement) == SQLITE_ROW else { throw currentError(sql: compiled.sql) }
-      let count = Int(sqlite3_column_int64(statement, 0))
-      succeeded = true
-      return SQLCountResult(count: count, metadata: metadata(count: count))
+      if sqlite3_prepare_v2(database, compiled.sql, -1, &prepared, nil) == SQLITE_OK, let statement = prepared {
+        defer { sqlite3_finalize(statement) }
+        try bind(compiled.parameters, to: statement)
+        if !(sqlite3_step(statement) == SQLITE_ROW) { throw currentError(sql: compiled.sql) }
+        let count = Int(sqlite3_column_int64(statement, 0))
+        succeeded = true
+        return SQLCountResult(count: count, metadata: metadata(count: count))
+      }
+      throw currentError(sql: compiled.sql)
     } catch {
       throw SQLExecutionFailure(cause: error, metadata: metadata())
     }
@@ -551,7 +574,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
 
   public func beginGraphTransaction() async throws {
     try await withConnection {
-      guard !graphTransactionActive else {
+      if graphTransactionActive {
         throw TeaQLError.execution("A graph transaction is already active")
       }
       try executeSQL("BEGIN IMMEDIATE")
@@ -561,7 +584,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
 
   public func commitGraphTransaction() async throws {
     try await withConnection(checkCancellation: false) {
-      guard graphTransactionActive else { throw TeaQLError.execution("No graph transaction is active") }
+      if !graphTransactionActive { throw TeaQLError.execution("No graph transaction is active") }
       try executeSQL("COMMIT")
       graphTransactionActive = false
     }
@@ -569,7 +592,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
 
   public func rollbackGraphTransaction() async throws {
     try await withConnection(checkCancellation: false) {
-      guard graphTransactionActive else { throw TeaQLError.execution("No graph transaction is active") }
+      if !graphTransactionActive { throw TeaQLError.execution("No graph transaction is active") }
       defer { graphTransactionActive = false }
       try executeSQL("ROLLBACK")
     }
@@ -580,7 +603,9 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     do {
       try Task.checkCancellation()
       try requireUsableConnection()
-      guard !graphTransactionActive else { throw TeaQLError.execution("SQLite already owns a graph transaction") }
+      if graphTransactionActive {
+        throw TeaQLError.execution("SQLite already owns a graph transaction")
+      }
       try executeSQL("BEGIN IMMEDIATE")
       let access = SQLiteTransactionAccess()
       contextTransactionOwner = access.id
@@ -592,7 +617,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   }
 
   func finishUserContextTransaction(_ access: SQLiteTransactionAccess, commit: Bool) throws {
-    guard contextTransactionOwner == access.id else { throw TransactionOutcomeUnknown() }
+    if contextTransactionOwner != access.id { throw TransactionOutcomeUnknown() }
     access.close()
     defer {
       access.finish()
@@ -666,11 +691,16 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     var mutation = mutation
     var insertValues = try normalizedValues(mutation.values, for: mutation.entity)
     if let id = mutation.entity.idProperty {
-      if insertValues[id.name] == nil {
-        insertValues[id.name] = .int(try allocateID(typeName: mutation.entity.name))
-      } else if case .int(let explicitID) = insertValues[id.name] {
-        try ensureIDFloorInCurrentTransaction(typeName: mutation.entity.name, floor: explicitID)
+      func prepareIdentifier() throws {
+        if insertValues[id.name] == nil {
+          insertValues[id.name] = .int(try allocateID(typeName: mutation.entity.name))
+          return
+        }
+        if case .int(let explicitID) = insertValues[id.name] {
+          try ensureIDFloorInCurrentTransaction(typeName: mutation.entity.name, floor: explicitID)
+        }
       }
+      try prepareIdentifier()
     }
     if let version = mutation.entity.versionProperty {
       insertValues[version.name] = .int(1)
@@ -683,7 +713,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     let properties = try insertValues.keys.sorted().map {
       try requireProperty($0, mutation.entity)
     }
-    guard !properties.isEmpty else { throw TeaQLError.execution("Insert values must not be empty") }
+    if properties.isEmpty { throw TeaQLError.execution("Insert values must not be empty") }
     let sql =
       "INSERT INTO \(quote(mutation.entity.table)) (\(properties.map { quote($0.column) }.joined(separator: ", "))) VALUES (\(Array(repeating: "?", count: properties.count).joined(separator: ", ")))"
     let values = properties.map { insertValues[$0.name] ?? .null }
@@ -726,9 +756,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
         "SELECT current_level FROM teaql_id_space WHERE type_name = ?",
         parameters: [.string(typeName)])
       {
-        guard current < Int64.max else {
-          throw TeaQLError.execution("ID space overflow for \(typeName)")
-        }
+        if !(current < Int64.max) { throw TeaQLError.execution("ID space overflow for \(typeName)") }
         let next = current + 1
         try run(
           "UPDATE teaql_id_space SET current_level = ? WHERE type_name = ? AND current_level = ?",
@@ -760,118 +788,114 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   }
 
   private func update(_ mutation: Mutation) throws -> MutationResult {
-    guard let id = mutation.id, let idProperty = mutation.entity.idProperty else {
-      throw TeaQLError.execution("Update requires entity ID metadata and an ID value")
+    if let id = mutation.id, let idProperty = mutation.entity.idProperty {
+      let versionProperty = mutation.entity.versionProperty
+      let normalized = try normalizedValues(mutation.values, for: mutation.entity)
+      let properties = try normalized.keys.sorted()
+        .filter { $0 != idProperty.name && $0 != versionProperty?.name }
+        .map { try requireProperty($0, mutation.entity) }
+      var assignments = properties.map { "\(quote($0.column)) = ?" }
+      var values = properties.map { normalized[$0.name] ?? .null }
+      var policies = properties.map { SQLParameterLogPolicy.field($0.name, in: mutation.entity) }
+      var whereSQL = "\(quote(idProperty.column)) = ?"
+      if let versionProperty {
+        let next = try MutationVersion.next(for: .update, original: mutation.expectedVersion)
+        assignments.append("\(quote(versionProperty.column)) = ?")
+        values.append(.int(next))
+        policies.append(.field(versionProperty.name, in: mutation.entity))
+        whereSQL += " AND \(quote(versionProperty.column)) = ?"
+      }
+      values.append(id)
+      policies.append(.field(idProperty.name, in: mutation.entity))
+      if let versionProperty, let expected = mutation.expectedVersion {
+        values.append(.int(expected))
+        policies.append(.field(versionProperty.name, in: mutation.entity))
+      }
+      if assignments.isEmpty { throw TeaQLError.execution("Update values must not be empty") }
+      let sql =
+        "UPDATE \(quote(mutation.entity.table)) SET \(assignments.joined(separator: ", ")) WHERE \(whereSQL)"
+      let startedAt = DispatchTime.now().uptimeNanoseconds
+      let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: "update", entity: mutation.entity.name)
+      do { try runObserved(sql, parameters: values, observation: observation) }
+      catch {
+        throw mutationFailure(error, mutation: mutation, operation: .update, sql: sql, values: values,
+          policies: policies, startedAt: startedAt, correlation: observation?.correlation)
+      }
+      let changed = Int(sqlite3_changes(database))
+      if changed == 0, let expected = mutation.expectedVersion {
+        throw mutationFailure(TeaQLError.optimisticLock(entity: mutation.entity.name, id: id, expectedVersion: expected),
+          mutation: mutation, operation: .update, sql: sql, values: values, policies: policies,
+          startedAt: startedAt, affectedRows: 0, executionOutcome: "success", correlation: observation?.correlation)
+      }
+      let metadata = SQLExecutionMetadata(
+          operation: .update,
+          auditReason: mutation.auditReason,
+          tracePath: mutationSQLTrace(mutation, operation: "update"),
+          mutationLineage: mutation.mutationLineage ?? [],
+          parameterizedSQL: sql,
+          parameters: values,
+          debugSQL: "",
+          elapsedMicros: elapsedMicros(since: startedAt),
+          affectedRows: changed,
+          resultSummary: "\(changed) rows affected", parameterLogPolicies: policies, generatedSQL: true, executionOutcome: "success")
+            .withTelemetryCorrelation(observation?.correlation)
+      if !(changed > 0) { return MutationResult(affectedRows: changed, metadata: metadata) }
+      let (record, read) = try fetchPersistedRecord(entity: mutation.entity, id: id, write: metadata)
+      return MutationResult(affectedRows: changed, persistedRecord: record,
+        metadata: metadata.includingStatements([metadata, read]))
     }
-    let versionProperty = mutation.entity.versionProperty
-    let normalized = try normalizedValues(mutation.values, for: mutation.entity)
-    let properties = try normalized.keys.sorted()
-      .filter { $0 != idProperty.name && $0 != versionProperty?.name }
-      .map { try requireProperty($0, mutation.entity) }
-    var assignments = properties.map { "\(quote($0.column)) = ?" }
-    var values = properties.map { normalized[$0.name] ?? .null }
-    var policies = properties.map { SQLParameterLogPolicy.field($0.name, in: mutation.entity) }
-    var whereSQL = "\(quote(idProperty.column)) = ?"
-    if let versionProperty {
-      let next = try MutationVersion.next(for: .update, original: mutation.expectedVersion)
-      assignments.append("\(quote(versionProperty.column)) = ?")
-      values.append(.int(next))
-      policies.append(.field(versionProperty.name, in: mutation.entity))
-      whereSQL += " AND \(quote(versionProperty.column)) = ?"
-    }
-    values.append(id)
-    policies.append(.field(idProperty.name, in: mutation.entity))
-    if let versionProperty, let expected = mutation.expectedVersion {
-      values.append(.int(expected))
-      policies.append(.field(versionProperty.name, in: mutation.entity))
-    }
-    guard !assignments.isEmpty else {
-      throw TeaQLError.execution("Update values must not be empty")
-    }
-    let sql =
-      "UPDATE \(quote(mutation.entity.table)) SET \(assignments.joined(separator: ", ")) WHERE \(whereSQL)"
-    let startedAt = DispatchTime.now().uptimeNanoseconds
-    let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: "update", entity: mutation.entity.name)
-    do { try runObserved(sql, parameters: values, observation: observation) }
-    catch {
-      throw mutationFailure(error, mutation: mutation, operation: .update, sql: sql, values: values,
-        policies: policies, startedAt: startedAt, correlation: observation?.correlation)
-    }
-    let changed = Int(sqlite3_changes(database))
-    if changed == 0, let expected = mutation.expectedVersion {
-      throw mutationFailure(TeaQLError.optimisticLock(entity: mutation.entity.name, id: id, expectedVersion: expected),
-        mutation: mutation, operation: .update, sql: sql, values: values, policies: policies,
-        startedAt: startedAt, affectedRows: 0, executionOutcome: "success", correlation: observation?.correlation)
-    }
-    let metadata = SQLExecutionMetadata(
-        operation: .update,
-        auditReason: mutation.auditReason,
-        tracePath: mutationSQLTrace(mutation, operation: "update"),
-        mutationLineage: mutation.mutationLineage ?? [],
-        parameterizedSQL: sql,
-        parameters: values,
-        debugSQL: "",
-        elapsedMicros: elapsedMicros(since: startedAt),
-        affectedRows: changed,
-        resultSummary: "\(changed) rows affected", parameterLogPolicies: policies, generatedSQL: true, executionOutcome: "success")
-          .withTelemetryCorrelation(observation?.correlation)
-    guard changed > 0 else { return MutationResult(affectedRows: changed, metadata: metadata) }
-    let (record, read) = try fetchPersistedRecord(entity: mutation.entity, id: id, write: metadata)
-    return MutationResult(affectedRows: changed, persistedRecord: record,
-      metadata: metadata.includingStatements([metadata, read]))
+    throw TeaQLError.execution("Update requires entity ID metadata and an ID value")
   }
 
   private func transitionVersion(_ mutation: Mutation) throws -> MutationResult {
-    guard let id = mutation.id, let idProperty = mutation.entity.idProperty else {
-      throw TeaQLError.execution("Version transition requires entity ID metadata and an ID value")
-    }
-    guard let versionProperty = mutation.entity.versionProperty,
-      let expected = mutation.expectedVersion
-    else {
+    if let id = mutation.id, let idProperty = mutation.entity.idProperty {
+      if let versionProperty = mutation.entity.versionProperty, let expected = mutation.expectedVersion {
+        let next = try MutationVersion.next(for: mutation.kind, original: expected)
+        let operation: SQLExecutionOperation = mutation.kind == .delete ? .delete : .recover
+        let sql =
+          "UPDATE \(quote(mutation.entity.table)) SET \(quote(versionProperty.column)) = ? WHERE \(quote(idProperty.column)) = ? AND \(quote(versionProperty.column)) = ?"
+        let values: [TeaQLValue] = [.int(next), id, .int(expected)]
+        let policies: [SQLParameterLogPolicy] = [.field(versionProperty.name, in: mutation.entity),
+          .field(idProperty.name, in: mutation.entity), .field(versionProperty.name, in: mutation.entity)]
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: operation.rawValue, entity: mutation.entity.name)
+        do { try runObserved(sql, parameters: values, observation: observation) }
+        catch {
+          throw mutationFailure(error, mutation: mutation, operation: operation, sql: sql, values: values,
+            policies: policies, startedAt: startedAt, correlation: observation?.correlation)
+        }
+        let changed = Int(sqlite3_changes(database))
+        if changed == 0 {
+          throw mutationFailure(TeaQLError.optimisticLock(entity: mutation.entity.name, id: id, expectedVersion: expected),
+            mutation: mutation, operation: operation, sql: sql, values: values, policies: policies,
+            startedAt: startedAt, affectedRows: 0, executionOutcome: "success", correlation: observation?.correlation)
+        }
+        let metadata = SQLExecutionMetadata(
+            operation: operation,
+            auditReason: mutation.auditReason,
+            tracePath: mutationSQLTrace(mutation, operation: operation.rawValue),
+            mutationLineage: mutation.mutationLineage ?? [],
+            parameterizedSQL: sql,
+            parameters: values,
+            debugSQL: "",
+            elapsedMicros: elapsedMicros(since: startedAt),
+            affectedRows: changed,
+            resultSummary: "\(changed) rows affected",
+            parameterLogPolicies: [.field(versionProperty.name, in: mutation.entity),
+              .field(idProperty.name, in: mutation.entity), .field(versionProperty.name, in: mutation.entity)],
+            generatedSQL: true, executionOutcome: "success").withTelemetryCorrelation(observation?.correlation)
+        let (record, read) = try fetchPersistedRecord(entity: mutation.entity, id: id, write: metadata)
+        // Triggers may replace the computed transition. Both result views must
+        // describe the same row read inside this transaction, not a prediction.
+        if let persistedVersion = record[versionProperty.name] {
+          return MutationResult(affectedRows: changed, generatedValues: [versionProperty.name: persistedVersion],
+            persistedRecord: record, metadata: metadata.includingStatements([metadata, read]))
+        }
+        throw TeaQLError.execution("Persisted version transition is missing its version field")
+      }
       throw TeaQLError.execution("Version transition requires version metadata and expectedVersion")
     }
-    let next = try MutationVersion.next(for: mutation.kind, original: expected)
-    let operation: SQLExecutionOperation = mutation.kind == .delete ? .delete : .recover
-    let sql =
-      "UPDATE \(quote(mutation.entity.table)) SET \(quote(versionProperty.column)) = ? WHERE \(quote(idProperty.column)) = ? AND \(quote(versionProperty.column)) = ?"
-    let values: [TeaQLValue] = [.int(next), id, .int(expected)]
-    let policies: [SQLParameterLogPolicy] = [.field(versionProperty.name, in: mutation.entity),
-      .field(idProperty.name, in: mutation.entity), .field(versionProperty.name, in: mutation.entity)]
-    let startedAt = DispatchTime.now().uptimeNanoseconds
-    let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: operation.rawValue, entity: mutation.entity.name)
-    do { try runObserved(sql, parameters: values, observation: observation) }
-    catch {
-      throw mutationFailure(error, mutation: mutation, operation: operation, sql: sql, values: values,
-        policies: policies, startedAt: startedAt, correlation: observation?.correlation)
-    }
-    let changed = Int(sqlite3_changes(database))
-    if changed == 0 {
-      throw mutationFailure(TeaQLError.optimisticLock(entity: mutation.entity.name, id: id, expectedVersion: expected),
-        mutation: mutation, operation: operation, sql: sql, values: values, policies: policies,
-        startedAt: startedAt, affectedRows: 0, executionOutcome: "success", correlation: observation?.correlation)
-    }
-    let metadata = SQLExecutionMetadata(
-        operation: operation,
-        auditReason: mutation.auditReason,
-        tracePath: mutationSQLTrace(mutation, operation: operation.rawValue),
-        mutationLineage: mutation.mutationLineage ?? [],
-        parameterizedSQL: sql,
-        parameters: values,
-        debugSQL: "",
-        elapsedMicros: elapsedMicros(since: startedAt),
-        affectedRows: changed,
-        resultSummary: "\(changed) rows affected",
-        parameterLogPolicies: [.field(versionProperty.name, in: mutation.entity),
-          .field(idProperty.name, in: mutation.entity), .field(versionProperty.name, in: mutation.entity)],
-        generatedSQL: true, executionOutcome: "success").withTelemetryCorrelation(observation?.correlation)
-    let (record, read) = try fetchPersistedRecord(entity: mutation.entity, id: id, write: metadata)
-    // Triggers may replace the computed transition. Both result views must
-    // describe the same row read inside this transaction, not a prediction.
-    guard let persistedVersion = record[versionProperty.name] else {
-      throw TeaQLError.execution("Persisted version transition is missing its version field")
-    }
-    return MutationResult(affectedRows: changed, generatedValues: [versionProperty.name: persistedVersion],
-      persistedRecord: record, metadata: metadata.includingStatements([metadata, read]))
+    throw TeaQLError.execution("Version transition requires entity ID metadata and an ID value")
   }
 
   private func insertAudit(_ mutation: Mutation, generatedValues: TeaQLRecord) throws {
@@ -895,103 +919,104 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
     query: SelectQuery? = nil) throws -> [TeaQLRecord]
   {
     var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(database, compiled.sql, -1, &statement, nil) == SQLITE_OK,
-      let statement
-    else {
-      throw currentError(sql: compiled.sql)
-    }
-    defer { sqlite3_finalize(statement) }
-    try bind(compiled.parameters, to: statement)
-    let grouped = query.map { !$0.aggregates.isEmpty || !$0.groupBy.isEmpty } ?? false
-    var resultTypes: [String: PropertyType] = [:]
-    var resultProperties: [String: PropertyDescriptor] = [:]
-    if let query {
-      for field in query.groupBy {
-        if let property = entity.property(named: field) {
-          let alias = query.groupByAliases?[field] ?? property.name
-          resultTypes[alias] = property.type
-          resultProperties[alias] = property
+    if sqlite3_prepare_v2(database, compiled.sql, -1, &statement, nil) == SQLITE_OK, let statement {
+      defer { sqlite3_finalize(statement) }
+      try bind(compiled.parameters, to: statement)
+      let grouped = query.map { !$0.aggregates.isEmpty || !$0.groupBy.isEmpty } ?? false
+      var resultTypes: [String: PropertyType] = [:]
+      var resultProperties: [String: PropertyDescriptor] = [:]
+      if let query {
+        for field in query.groupBy {
+          if let property = entity.property(named: field) {
+            let alias = query.groupByAliases?[field] ?? property.name
+            resultTypes[alias] = property.type
+            resultProperties[alias] = property
+          }
         }
-      }
-      for aggregate in query.aggregates {
-        if aggregate.function == .count { resultTypes[aggregate.alias] = .int }
-        else if let property = entity.property(named: aggregate.field) {
-          // SUM/AVG of the physical 0/1 representation are numeric results,
-          // not a new Boolean. MIN/MAX and group keys retain the source type.
-          if property.type == .bool && (aggregate.function == .sum || aggregate.function == .avg) {
+        for aggregate in query.aggregates {
+          if aggregate.function == .count {
             resultTypes[aggregate.alias] = .int
-          } else {
+            continue
+          }
+          if let property = entity.property(named: aggregate.field) {
+            // SUM/AVG of the physical 0/1 representation are numeric results,
+            // not a new Boolean. MIN/MAX and group keys retain the source type.
+            if property.type == .bool && (aggregate.function == .sum || aggregate.function == .avg) {
+              resultTypes[aggregate.alias] = .int
+              continue
+            }
             resultTypes[aggregate.alias] = property.type
             resultProperties[aggregate.alias] = property
           }
         }
       }
-    }
-    var records: [TeaQLRecord] = []
-    while true {
-      switch sqlite3_step(statement) {
-      case SQLITE_ROW:
-        var record: TeaQLRecord = [:]
-        for index in 0..<sqlite3_column_count(statement) {
-          let column = String(cString: sqlite3_column_name(statement, index))
-          let property = grouped ? nil : entity.properties.first {
-            $0.column.caseInsensitiveCompare(column) == .orderedSame
+      var records: [TeaQLRecord] = []
+      while true {
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+          var record: TeaQLRecord = [:]
+          for index in 0..<sqlite3_column_count(statement) {
+            let column = String(cString: sqlite3_column_name(statement, index))
+            let property = grouped ? nil : entity.properties.first {
+              $0.column.caseInsensitiveCompare(column) == .orderedSame
+            }
+            record[property?.name ?? column] = try decode(statement, index: index,
+              type: grouped ? resultTypes[column] : property?.type,
+              property: grouped ? resultProperties[column] : property, entity: entity)
           }
-          record[property?.name ?? column] = try decode(statement, index: index,
-            type: grouped ? resultTypes[column] : property?.type,
-            property: grouped ? resultProperties[column] : property, entity: entity)
+          records.append(record)
+        case SQLITE_DONE: return records
+        default: throw currentError(sql: compiled.sql)
         }
-        records.append(record)
-      case SQLITE_DONE: return records
-      default: throw currentError(sql: compiled.sql)
       }
     }
+    throw currentError(sql: compiled.sql)
   }
 
   private func fetchPersistedRecord(
     entity: EntityDescriptor, id: TeaQLValue?, write: SQLExecutionMetadata
   ) throws -> (TeaQLRecord, SQLExecutionMetadata) {
-    guard let id, let idProperty = entity.idProperty else {
-      throw TeaQLError.execution(
-        "Persisted state refresh requires entity ID metadata and an ID value")
-    }
-    let columns = entity.properties.map { quote($0.column) }.joined(separator: ", ")
-    let compiled = CompiledSQL(
-      sql: "SELECT \(columns) FROM \(quote(entity.table)) WHERE \(quote(idProperty.column)) = ?",
-      parameters: [id], parameterLogPolicies: [.field(idProperty.name, in: entity)], generatedSQL: true
-    )
-    let startedAt = DispatchTime.now().uptimeNanoseconds
-    var resultCount: Int?
-    let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: "readback", entity: entity.name)
-    defer { observation?.finish(success: resultCount != nil) }
-    let intent = try MutationIntent(comment: write.auditReason).readbackIntent()
-    var readQuery = SelectQuery(entity: entity)
-    readQuery.filter = .equal(idProperty.name, id)
-    let request = QueryRequest(query: readQuery, intent: intent)
-    func readMetadata(rejected: Bool = false) -> SQLExecutionMetadata {
-      SQLExecutionMetadata(operation: .select, comment: intent.comment,
-        purpose: intent.purpose, auditReason: write.auditReason,
-        tracePath: TraceChain.readback(write.tracePath), traceChain: request.scope.recover(),
-        mutationLineage: write.mutationLineage,
-        parameterizedSQL: compiled.sql, parameters: compiled.parameters,
-        debugSQL: "", elapsedMicros: elapsedMicros(since: startedAt), resultCount: resultCount,
-        resultSummary: resultCount.map { "\($0) rows returned" + (rejected ? "; persisted snapshot rejected" : "") }
-          ?? "readback failed; row count unknown",
-        parameterLogPolicies: compiled.parameterLogPolicies, generatedSQL: true,
-        executionOutcome: resultCount == nil ? "failure" : "success").withTelemetryCorrelation(observation?.correlation)
-    }
-    do {
-      let records = try fetch(compiled, entity: entity)
-      resultCount = records.count
-      guard records.count == 1 else {
-        throw TeaQLError.execution("Persisted state refresh expected one \(entity.name) row; found \(records.count)")
+    if let id, let idProperty = entity.idProperty {
+      let columns = entity.properties.map { quote($0.column) }.joined(separator: ", ")
+      let compiled = CompiledSQL(
+        sql: "SELECT \(columns) FROM \(quote(entity.table)) WHERE \(quote(idProperty.column)) = ?",
+        parameters: [id], parameterLogPolicies: [.field(idProperty.name, in: entity)], generatedSQL: true
+      )
+      let startedAt = DispatchTime.now().uptimeNanoseconds
+      var resultCount: Int?
+      let observation = SQLTelemetryObservationContext.observer?.beginSQL(operation: "readback", entity: entity.name)
+      defer { observation?.finish(success: resultCount != nil) }
+      let intent = try MutationIntent(comment: write.auditReason).readbackIntent()
+      var readQuery = SelectQuery(entity: entity)
+      readQuery.filter = .equal(idProperty.name, id)
+      let request = QueryRequest(query: readQuery, intent: intent)
+      func readMetadata(rejected: Bool = false) -> SQLExecutionMetadata {
+        SQLExecutionMetadata(operation: .select, comment: intent.comment,
+          purpose: intent.purpose, auditReason: write.auditReason,
+          tracePath: TraceChain.readback(write.tracePath), traceChain: request.scope.recover(),
+          mutationLineage: write.mutationLineage,
+          parameterizedSQL: compiled.sql, parameters: compiled.parameters,
+          debugSQL: "", elapsedMicros: elapsedMicros(since: startedAt), resultCount: resultCount,
+          resultSummary: resultCount.map { "\($0) rows returned" + (rejected ? "; persisted snapshot rejected" : "") }
+            ?? "readback failed; row count unknown",
+          parameterLogPolicies: compiled.parameterLogPolicies, generatedSQL: true,
+          executionOutcome: resultCount == nil ? "failure" : "success").withTelemetryCorrelation(observation?.correlation)
       }
-      return (records[0], readMetadata())
-    } catch {
-      let read = readMetadata(rejected: true)
-      throw SQLExecutionFailure(cause: error, diagnostics: [SQLFailureDiagnostic(metadata: write),
-        SQLFailureDiagnostic(metadata: read, intentSource: write)])
+      do {
+        let records = try fetch(compiled, entity: entity)
+        resultCount = records.count
+        if records.count != 1 {
+          throw TeaQLError.execution("Persisted state refresh expected one \(entity.name) row; found \(records.count)")
+        }
+        return (records[0], readMetadata())
+      } catch {
+        let read = readMetadata(rejected: true)
+        throw SQLExecutionFailure(cause: error, diagnostics: [SQLFailureDiagnostic(metadata: write),
+          SQLFailureDiagnostic(metadata: read, intentSource: write)])
+      }
     }
+    throw TeaQLError.execution(
+      "Persisted state refresh requires entity ID metadata and an ID value")
   }
 
   private func executeSQL(_ sql: String) throws { try run(sql, parameters: []) }
@@ -1021,26 +1046,27 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
 
   private func run(_ sql: String, parameters: [TeaQLValue]) throws {
     var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-      throw currentError(sql: sql)
+    if sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement {
+      defer { sqlite3_finalize(statement) }
+      try bind(parameters, to: statement)
+      if !(sqlite3_step(statement) == SQLITE_DONE) { throw currentError(sql: sql) }
+      return
     }
-    defer { sqlite3_finalize(statement) }
-    try bind(parameters, to: statement)
-    guard sqlite3_step(statement) == SQLITE_DONE else { throw currentError(sql: sql) }
+    throw currentError(sql: sql)
   }
 
   private func scalarInt64(_ sql: String, parameters: [TeaQLValue]) throws -> Int64? {
     var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
-      let statement
-    else { throw currentError(sql: sql) }
-    defer { sqlite3_finalize(statement) }
-    try bind(parameters, to: statement)
-    switch sqlite3_step(statement) {
-    case SQLITE_ROW: return sqlite3_column_int64(statement, 0)
-    case SQLITE_DONE: return nil
-    default: throw currentError(sql: sql)
+    if sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement {
+      defer { sqlite3_finalize(statement) }
+      try bind(parameters, to: statement)
+      switch sqlite3_step(statement) {
+      case SQLITE_ROW: return sqlite3_column_int64(statement, 0)
+      case SQLITE_DONE: return nil
+      default: throw currentError(sql: sql)
+      }
     }
+    throw currentError(sql: sql)
   }
 
   private func bind(_ values: [TeaQLValue], to statement: OpaquePointer) throws {
@@ -1054,7 +1080,7 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
       case .uint(let value) where value <= UInt64(Int64.max):
         result = sqlite3_bind_int64(statement, index, Int64(value))
       case .double(let value):
-        guard value.isFinite else { throw SQLiteError.unsupportedValue("non-finite floating-point value") }
+        if !value.isFinite { throw SQLiteError.unsupportedValue("non-finite floating-point value") }
         result = sqlite3_bind_double(statement, index, value)
       case .decimal(let value): result = try bindText(String(describing: value), statement, index)
       case .string(let value): result = try bindText(value, statement, index)
@@ -1073,17 +1099,17 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
           String(data: try JSONEncoder().encode(value), encoding: .utf8)!, statement, index)
       default: throw SQLiteError.unsupportedValue(render(value))
       }
-      guard result == SQLITE_OK else { throw currentError(sql: nil) }
+      if result != SQLITE_OK { throw currentError(sql: nil) }
     }
   }
 
   private func bindText(_ value: String, _ statement: OpaquePointer, _ index: Int32) throws -> Int32 {
-    guard let count = Int32(exactly: value.utf8.count) else {
-      throw TeaQLError.execution("SQLite text exceeds the supported byte length")
+    if let count = Int32(exactly: value.utf8.count) {
+      // -1 means strlen, not the Swift string length. NUL is valid ordinary
+      // text and must also reach the Decimal CHECK rather than hiding a suffix.
+      return value.withCString { sqlite3_bind_text(statement, index, $0, count, sqliteTransient) }
     }
-    // -1 means strlen, not the Swift string length. NUL is valid ordinary
-    // text and must also reach the Decimal CHECK rather than hiding a suffix.
-    return value.withCString { sqlite3_bind_text(statement, index, $0, count, sqliteTransient) }
+    throw TeaQLError.execution("SQLite text exceeds the supported byte length")
   }
 
   private func decode(_ statement: OpaquePointer, index: Int32,
@@ -1091,15 +1117,17 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   {
     let storageType = sqlite3_column_type(statement, index)
     if type == .bool && storageType != SQLITE_NULL {
-      guard let property else { throw TeaQLError.execution("Boolean result lacks source field metadata") }
-      guard storageType == SQLITE_INTEGER else {
-        throw CheckException([ModeledBoolean.invalidValue(entity: entity, property: property)])
+      if let property {
+        if storageType != SQLITE_INTEGER {
+          throw CheckException([ModeledBoolean.invalidValue(entity: entity, property: property)])
+        }
+        let value = sqlite3_column_int64(statement, index)
+        if !(value == 0 || value == 1) {
+          throw CheckException([ModeledBoolean.invalidValue(entity: entity, property: property)])
+        }
+        return .bool(value == 1)
       }
-      let value = sqlite3_column_int64(statement, index)
-      guard value == 0 || value == 1 else {
-        throw CheckException([ModeledBoolean.invalidValue(entity: entity, property: property)])
-      }
-      return .bool(value == 1)
+      throw TeaQLError.execution("Boolean result lacks source field metadata")
     }
     if type == .decimal && storageType != SQLITE_NULL && storageType != SQLITE_TEXT {
       throw TeaQLError.execution("SQLite Decimal value is not stored as exact text; migrate the column before reading")
@@ -1112,44 +1140,48 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
       return .int(value)
     case SQLITE_FLOAT:
       let value = sqlite3_column_double(statement, index)
-      guard value.isFinite else { throw SQLiteError.unsupportedValue("non-finite stored floating-point value") }
+      if !value.isFinite {
+        throw SQLiteError.unsupportedValue("non-finite stored floating-point value")
+      }
       return .double(value)
     case SQLITE_BLOB:
       let count = Int(sqlite3_column_bytes(statement, index))
-      guard let bytes = sqlite3_column_blob(statement, index) else { return .data(Data()) }
-      return .data(Data(bytes: bytes, count: count))
+      if let bytes = sqlite3_column_blob(statement, index) {
+        return .data(Data(bytes: bytes, count: count))
+      }
+      return .data(Data())
     default:
       let textPointer = sqlite3_column_text(statement, index)
       let byteCount = sqlite3_column_bytes(statement, index)
       if type == .decimal && byteCount > 256 {
         throw TeaQLError.execution("SQLite Decimal text is invalid or exceeds supported precision")
       }
-      guard let text = sqliteText(textPointer, count: byteCount) else {
-        throw TeaQLError.execution("SQLite text contains invalid UTF-8")
-      }
-      if type == .decimal {
-        guard let decimal = parseExactDecimal(text) else {
+      if let text = sqliteText(textPointer, count: byteCount) {
+        if type == .decimal {
+          if let decimal = parseExactDecimal(text) {
+            return .decimal(decimal)
+          }
           throw TeaQLError.execution("SQLite Decimal text is invalid or exceeds supported precision")
         }
-        return .decimal(decimal)
+        if type == .date {
+          // `.date` is used by generated Swift `Date` properties for both
+          // calendar dates and audit instants. Preserve a full ISO-8601 instant
+          // as a typed Date; only the date-only storage form is a calendar date.
+          if let instant = ISO8601DateFormatter().date(from: text) { return .date(instant) }
+          return .calendarDate(text)
+        }
+        if type == .localDateTime { return .localDateTime(text) }
+        if type == .timestamp {
+          if let date = ISO8601DateFormatter().date(from: text) { return .date(date) }
+          let formatter = DateFormatter()
+          formatter.locale = Locale(identifier: "en_US_POSIX")
+          formatter.timeZone = TimeZone(secondsFromGMT: 0)
+          formatter.dateFormat = type == .date ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss"
+          if let date = formatter.date(from: text) { return .date(date) }
+        }
+        return .string(text)
       }
-      if type == .date {
-        // `.date` is used by generated Swift `Date` properties for both
-        // calendar dates and audit instants. Preserve a full ISO-8601 instant
-        // as a typed Date; only the date-only storage form is a calendar date.
-        if let instant = ISO8601DateFormatter().date(from: text) { return .date(instant) }
-        return .calendarDate(text)
-      }
-      if type == .localDateTime { return .localDateTime(text) }
-      if type == .timestamp {
-        if let date = ISO8601DateFormatter().date(from: text) { return .date(date) }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = type == .date ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss"
-        if let date = formatter.date(from: text) { return .date(date) }
-      }
-      return .string(text)
+      throw TeaQLError.execution("SQLite text contains invalid UTF-8")
     }
   }
 
@@ -1179,10 +1211,10 @@ public actor SQLiteDataService: UserContextTransactionExecutor, GraphTransaction
   private func requireProperty(_ name: String, _ entity: EntityDescriptor) throws
     -> PropertyDescriptor
   {
-    guard let property = entity.property(named: name) else {
-      throw TeaQLError.unknownProperty(entity: entity.name, property: name)
+    if let property = entity.property(named: name) {
+      return property
     }
-    return property
+    throw TeaQLError.unknownProperty(entity: entity.name, property: name)
   }
 
   private func quote(_ identifier: String) -> String {

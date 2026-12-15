@@ -42,10 +42,10 @@ enum OrderedJSON: Sendable {
       .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid entity JSON"))
     }
     mutating func document() throws -> OrderedJSON {
-      guard bytes.count <= 1_048_576 else { throw invalid }
+      if !(bytes.count <= 1_048_576) { throw invalid }
       let root = try value(0)
       space()
-      guard offset == bytes.count else { throw invalid }
+      if offset != bytes.count { throw invalid }
       return root
     }
     mutating func space() {
@@ -53,14 +53,14 @@ enum OrderedJSON: Sendable {
     }
     mutating func take(_ b: UInt8) -> Bool {
       space()
-      guard offset < bytes.count, bytes[offset] == b else { return false }
+      if !(offset < bytes.count) || !(bytes[offset] == b) { return false }
       offset += 1
       return true
     }
     mutating func string() throws -> (String, Data) {
       space()
       let start = offset
-      guard take(34) else { throw invalid }
+      if !(take(34)) { throw invalid }
       var escaped = false
       while offset < bytes.count {
         let c = bytes[offset]
@@ -69,22 +69,22 @@ enum OrderedJSON: Sendable {
           let data = Data(bytes[start..<offset])
           return (try JSONDecoder().decode(String.self, from: data), data)
         }
-        if !escaped && c == 92 { escaped = true } else { escaped = false }
+        escaped = !escaped && c == 92
       }
       throw invalid
     }
     mutating func value(_ depth: Int) throws -> OrderedJSON {
       space()
-      guard depth <= 64, offset < bytes.count else { throw invalid }
+      if !(depth <= 64) || !(offset < bytes.count) { throw invalid }
       if take(123) {
         var fields: [(String, OrderedJSON)] = []
         if take(125) { return .object(fields) }
         while true {
           let (key, _) = try string()
-          guard take(58) else { throw invalid }
+          if !(take(58)) { throw invalid }
           fields.append((key, try value(depth + 1)))
           if take(125) { return .object(fields) }
-          guard take(44) else { throw invalid }
+          if !(take(44)) { throw invalid }
         }
       }
       if take(91) {
@@ -93,7 +93,7 @@ enum OrderedJSON: Sendable {
         while true {
           items.append(try value(depth + 1))
           if take(93) { return .array(items) }
-          guard take(44) else { throw invalid }
+          if !(take(44)) { throw invalid }
         }
       }
       if bytes[offset] == 34 { return .scalar(try string().1) }
@@ -101,7 +101,7 @@ enum OrderedJSON: Sendable {
       while offset < bytes.count && ![9, 10, 13, 32, 44, 93, 125].contains(bytes[offset]) {
         offset += 1
       }
-      guard offset > start else { throw invalid }
+      if !(offset > start) { throw invalid }
       let data = Data(bytes[start..<offset])
       _ = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
       return .scalar(data)

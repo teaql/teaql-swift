@@ -35,10 +35,10 @@ final class QueueAdmission: @unchecked Sendable {
   func observe(prefix: Int, timeout: TimeInterval, complete: @escaping @Sendable (Bool) -> Void) {
     let ticket = UUID()
     let pendingPrefix = lock.withLock {
-      guard pending.values.contains(where: { $0.sequence <= prefix }) else { return false }
+      if !(pending.values.contains(where: { $0.sequence <= prefix })) { return false }
       waiters[ticket] = PrefixWaiter(prefix: prefix, complete: complete); return true
     }
-    guard pendingPrefix else { complete(true); return }
+    if !pendingPrefix { complete(true); return }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in
       let expired = lock.withLock { waiters.removeValue(forKey: ticket) }
       expired?.complete(false)
@@ -69,11 +69,13 @@ final class QueueAdmission: @unchecked Sendable {
   func submit(_ identity: String, handoff: () -> Bool) -> Bool {
     let reason: String? = lock.withLock {
       offered += 1
-      guard !closed else { late += 1; return "shutdown" }
-      guard pending[identity] == nil else { handoffFailed += 1; return "handoff_failure" }
-      guard pending.count < capacity else { overflow += 1; return "queue_overflow" }
+      if closed { late += 1; return "shutdown" }
+      if !(pending[identity] == nil) { handoffFailed += 1; return "handoff_failure" }
+      if !(pending.count < capacity) { overflow += 1; return "queue_overflow" }
       pending[identity] = Entry(sequence: admitted + 1)
-      guard handoff() else { pending.removeValue(forKey: identity); handoffFailed += 1; return "handoff_failure" }
+      if !(handoff()) {
+        pending.removeValue(forKey: identity); handoffFailed += 1; return "handoff_failure"
+      }
       admitted += 1
       peakOutstanding = max(peakOutstanding, pending.count)
       return nil
@@ -138,7 +140,7 @@ final class AdmittedSpanProcessor: SpanProcessor, @unchecked Sendable {
   }
   func onStart(parentContext: SpanContext?, span: any ReadableSpan) {}
   func onEnd(span: any ReadableSpan) {
-    guard span.context.traceFlags.sampled else { return }
+    if !span.context.traceFlags.sampled { return }
     admission.submit(spanIdentity(span.context)) { batch.onEnd(span: span); return true }
   }
   func forceFlush(timeout: TimeInterval?) {
@@ -170,7 +172,7 @@ private final class AdmittedSpanExporter: SpanExporter, @unchecked Sendable {
     let admitted = admission.beginExport(spans.map(spanIdentity))
     defer { admission.complete(admitted) }
     let actual = spans.filter { admitted.contains(spanIdentity($0)) }
-    guard !actual.isEmpty else { return .success }
+    if actual.isEmpty { return .success }
     return exporter.export(spans: actual, explicitTimeout: explicitTimeout)
   }
   func flush(explicitTimeout: TimeInterval?) -> SpanExporterResultCode { exporter.flush(explicitTimeout: explicitTimeout) }
@@ -231,10 +233,12 @@ private final class AdmittedLogExporter: LogRecordExporter, @unchecked Sendable 
     let admitted = admission.beginExport(tickets)
     defer { admission.complete(admitted) }
     let actual = logRecords.compactMap { record -> ReadableLogRecord? in
-      guard case .string(let ticket) = record.attributes[logAdmissionTicket], admitted.contains(ticket) else { return nil }
-      var clean = record; clean.setAttribute(key: logAdmissionTicket, value: nil); return clean
+      if case .string(let ticket) = record.attributes[logAdmissionTicket], admitted.contains(ticket) {
+        var clean = record; clean.setAttribute(key: logAdmissionTicket, value: nil); return clean
+      }
+      return nil
     }
-    guard !actual.isEmpty else { return .success }
+    if actual.isEmpty { return .success }
     return exporter.export(logRecords: actual, explicitTimeout: explicitTimeout)
   }
   func forceFlush(explicitTimeout: TimeInterval?) -> ExportResult { exporter.forceFlush(explicitTimeout: explicitTimeout) }

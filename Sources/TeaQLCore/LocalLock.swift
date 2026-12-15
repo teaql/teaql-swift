@@ -30,16 +30,16 @@ public final class LocalLock: @unchecked Sendable {
               ? now.addingTimeInterval(Double(expireMillis) / 1_000) : nil)
           return true
         }
-        guard timeoutMillis > 0, now < deadline else { return false }
+        if !(timeoutMillis > 0) || !(now < deadline) { return false }
         let wakeAt = min(deadline, current.expiresAt ?? deadline)
         _ = condition.wait(until: wakeAt)
-      } else {
-        entries[key] = Entry(
-          owner: owner,
-          expiresAt: expireMillis > 0
-            ? now.addingTimeInterval(Double(expireMillis) / 1_000) : nil)
-        return true
+        continue
       }
+      entries[key] = Entry(
+        owner: owner,
+        expiresAt: expireMillis > 0
+          ? now.addingTimeInterval(Double(expireMillis) / 1_000) : nil)
+      return true
     }
   }
 

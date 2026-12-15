@@ -4,7 +4,7 @@ package enum ModeledBoolean {
   package static func violation(_ value: TeaQLValue, entity: EntityDescriptor,
     property: PropertyDescriptor) -> CheckResult?
   {
-    guard property.type == .bool else { return nil }
+    if property.type != .bool { return nil }
     // Requiredness belongs to Checker; partial records and nullable values
     // must not turn into a new full-entity validation requirement here.
     switch value {
@@ -23,11 +23,14 @@ package enum ModeledBoolean {
     violations: inout [CheckResult])
   {
     for (name, value) in values {
-      guard let property = entity.property(named: name),
-        let result = violation(value, entity: entity, property: property) else { continue }
-      if !violations.contains(where: { $0.ruleID == result.ruleID && $0.location == result.location }) {
-        violations.append(result)
+      if let property = entity.property(named: name),
+        let result = violation(value, entity: entity, property: property) {
+        if !violations.contains(where: { $0.ruleID == result.ruleID && $0.location == result.location }) {
+          violations.append(result)
+        }
+        continue
       }
+      continue
     }
   }
 }

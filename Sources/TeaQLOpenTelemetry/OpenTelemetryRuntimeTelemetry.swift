@@ -82,9 +82,12 @@ public final class OpenTelemetryRuntimeTelemetry: RuntimeTelemetry, @unchecked S
   }
 
   public func inject(_ carrier: inout [String: String]) {
-    guard let spanContext = OpenTelemetry.instance.contextProvider.activeSpan?.context else { return }
-    OpenTelemetry.instance.propagators.textMapPropagator.inject(
-      spanContext: spanContext, carrier: &carrier, setter: DictionarySetter())
+    if let spanContext = OpenTelemetry.instance.contextProvider.activeSpan?.context {
+      OpenTelemetry.instance.propagators.textMapPropagator.inject(
+        spanContext: spanContext, carrier: &carrier, setter: DictionarySetter())
+      return
+    }
+    return
   }
 
   public func flush() async { await flushLifecycle() }

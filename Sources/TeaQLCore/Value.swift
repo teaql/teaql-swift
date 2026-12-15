@@ -20,23 +20,37 @@ public enum TeaQLValue: Sendable, Hashable, Codable {
     let container = try decoder.singleValueContainer()
     if container.decodeNil() {
       self = .null
-    } else if let value = try? container.decode(Bool.self) {
-      self = .bool(value)
-    } else if let value = try? container.decode(Int64.self) {
-      self = .int(value)
-    } else if let value = try? container.decode(UInt64.self) {
-      self = .uint(value)
-    } else if let value = try? container.decode(Decimal.self) {
-      self = .decimal(value)
-    } else if let value = try? container.decode(Double.self) {
-      self = .double(value)
-    } else if let value = try? container.decode(String.self) {
-      self = .string(value)
-    } else if let value = try? container.decode([TeaQLValue].self) {
-      self = .array(value)
-    } else {
-      self = .object(try container.decode([String: TeaQLValue].self))
+      return
     }
+    if let value = try? container.decode(Bool.self) {
+      self = .bool(value)
+      return
+    }
+    if let value = try? container.decode(Int64.self) {
+      self = .int(value)
+      return
+    }
+    if let value = try? container.decode(UInt64.self) {
+      self = .uint(value)
+      return
+    }
+    if let value = try? container.decode(Decimal.self) {
+      self = .decimal(value)
+      return
+    }
+    if let value = try? container.decode(Double.self) {
+      self = .double(value)
+      return
+    }
+    if let value = try? container.decode(String.self) {
+      self = .string(value)
+      return
+    }
+    if let value = try? container.decode([TeaQLValue].self) {
+      self = .array(value)
+      return
+    }
+    self = .object(try container.decode([String: TeaQLValue].self))
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -80,7 +94,8 @@ extension TeaQLValue {
   }
 
   public var boolValue: Bool? {
-    if case .bool(let value) = self { value } else { nil }
+    if case .bool(let value) = self { return value }
+    return nil
   }
 
   public var doubleValue: Double? {

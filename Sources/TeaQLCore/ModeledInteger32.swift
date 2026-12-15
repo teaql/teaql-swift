@@ -8,19 +8,22 @@ import Foundation
     case .int(let number): return Int32(exactly: number).map(Int64.init)
     case .uint(let number): return Int32(exactly: number).map(Int64.init)
     case .decimal(let number):
-      guard !number.isNaN, number >= Decimal(Int32.min), number <= Decimal(Int32.max) else { return nil }
+      if number.isNaN || !(number >= Decimal(Int32.min)) || !(number <= Decimal(Int32.max)) {
+        return nil
+      }
       var original = number, integral = Decimal()
       NSDecimalRound(&integral, &original, 0, .plain)
-      guard integral == number else { return nil }
+      if integral != number { return nil }
       return NSDecimalNumber(decimal: number).int64Value
     default: return nil
     }
   }
 
   public static func error(_ value: TeaQLValue, entity: EntityDescriptor, field: String) -> CheckException? {
-    guard let property = entity.property(named: field), property.isInt32,
-      value != .null, exactValue(value) == nil else { return nil }
-    return CheckException([violation(entity, property)])
+    if let property = entity.property(named: field), property.isInt32, value != .null, exactValue(value) == nil {
+      return CheckException([violation(entity, property)])
+    }
+    return nil
   }
 
   /// Normalize only actually present Integer values, retaining absence/null and
@@ -30,13 +33,18 @@ import Foundation
     var result = record
     for property in entity.properties where property.isInt32 {
       for name in Set([property.name, property.modelName ?? property.name, property.column]) {
-        guard let value = record[name] else { continue }
-        if value == .null {
-          if !property.nullable { throw CheckException([violation(entity, property)]) }
-          continue
+        if let value = record[name] {
+          if value == .null {
+            if !property.nullable { throw CheckException([violation(entity, property)]) }
+            continue
+          }
+          if let number = exactValue(value) {
+            if value != .int(number) { result[name] = .int(number) }
+            continue
+          }
+          throw CheckException([violation(entity, property)])
         }
-        guard let number = exactValue(value) else { throw CheckException([violation(entity, property)]) }
-        if value != .int(number) { result[name] = .int(number) }
+        continue
       }
     }
     return result
@@ -44,8 +52,8 @@ import Foundation
 
   package static func validateMetadata(_ entity: EntityDescriptor) throws {
     for property in entity.properties where property.isInt32 {
-      guard property.type == .int && !property.isID && !property.isVersion
-        && !property.isRelation && property.referencedEntity == nil else {
+      if !(property.type == .int && !property.isID && !property.isVersion
+              && !property.isRelation && property.referencedEntity == nil) {
         throw TeaQLError.execution("INVALID_INTEGER32_METADATA: \(entity.name).\(property.modelName ?? property.name)")
       }
     }
@@ -56,12 +64,17 @@ import Foundation
     try validateMetadata(entity)
     for property in entity.properties where property.isInt32 {
       let name = property.modelName ?? property.name
-      guard let value = values[name], value != .null else { continue }
-      if let number = exactValue(value) {
-        if value != .int(number) { values[name] = .int(number) }
-      } else if !violations.contains(where: { $0.ruleID == "invalid_type" && $0.location == .property(name) }) {
-        violations.append(violation(entity, property))
+      if let value = values[name], value != .null {
+        if let number = exactValue(value) {
+          if value != .int(number) { values[name] = .int(number) }
+          continue
+        }
+        if !violations.contains(where: { $0.ruleID == "invalid_type" && $0.location == .property(name) }) {
+          violations.append(violation(entity, property))
+        }
+        continue
       }
+      continue
     }
   }
 

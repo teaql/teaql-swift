@@ -38,14 +38,20 @@ package final class ContextFixFrame: @unchecked Sendable {
   private static func hasBusinessChange(_ mutation: Mutation, baseline: Mutation,
     fields: [String: ContextFieldFunctions]) -> Bool {
     mutation.kind == .create || mutation.kind == .update && mutation.values.contains { field, value in
-      guard !field.hasPrefix("_"), field != "id", field != "version", fields[field] == nil else { return false }
-      guard let property = baseline.entity.property(named: field) else { return true }
-      let old = baseline.loadedValues[property.name] ?? baseline.loadedValues[field] ?? baseline.loadedValues[property.column]
-      return old.map { !LoadedScalarRestoration.same(value, $0, property: property) } ?? true
+      if field.hasPrefix("_") || field == "id" || field == "version" || !(fields[field] == nil) {
+        return false
+      }
+      if let property = baseline.entity.property(named: field) {
+        let old = baseline.loadedValues[property.name] ?? baseline.loadedValues[field] ?? baseline.loadedValues[property.column]
+        return old.map { !LoadedScalarRestoration.same(value, $0, property: property) } ?? true
+      }
+      return true
     }
   }
   func normalizeFinalIntent(_ mutation: inout Mutation) {
-    guard mutation.kind == .update, !Self.hasBusinessChange(mutation, baseline: original, fields: fields) else { return }
+    if mutation.kind != .update || Self.hasBusinessChange(mutation, baseline: original, fields: fields) {
+      return
+    }
     for field in fields.keys { mutation.values[field] = original.values[field] }
   }
   func isActive() -> Bool { lock.withLock { active } }
@@ -61,8 +67,10 @@ public enum ContextFix {
     return fields
   }
   public static func allowed(_ context: UserContext, mutation: Mutation) -> Bool {
-    guard let frame = context.contextFixFrame, frame.isActive(), owns(frame, mutation) else { return false }
-    return frame.allowed
+    if let frame = context.contextFixFrame, frame.isActive(), owns(frame, mutation) {
+      return frame.allowed
+    }
+    return false
   }
 
   public static func apply(_ context: UserContext, mutation: inout Mutation, now: Date,
@@ -71,31 +79,48 @@ public enum ContextFix {
       CheckException(context.translateCheckResults([CheckResult(ruleID: "invalid_type", location: .property(field),
         message: "Context Fix failed for this field", entityType: mutation.entity.name)]))
     }
-    guard let frame = context.contextFixFrame, frame.isActive(), owns(frame, mutation) else { throw invalid() }
-    guard frame.allowed else { return }
-    guard let property = frame.original.entity.property(named: field), field == (property.modelName ?? property.name),
-      let declaration = frame.fields[field],
-      (mutation.kind == .create ? declaration.create : declaration.update) == function else { throw invalid() }
-    var result: TeaQLValue?
-    // Do not retain a provider error, raw input or underlying-error cause.
-    do {
-      let input = ContextFixInput(entity: mutation.entity.name, field: field, function: function,
-        arguments: arguments, operation: mutation.kind, now: now)
-      let value: TeaQLValue
-      if let resolver = context.contextFixResolver { value = try resolver.resolve(context: context, input: input) }
-      else if function == "now" {
-        let millis = now.timeIntervalSince1970 * 1_000
-        guard millis.isFinite, millis >= Double(Int64.min), millis < Double(Int64.max) else { throw invalid() }
-        value = .timestamp(Int64(millis))
-      } else if function == "uniStr" {
-        value = .string((arguments.first ?? "") + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
-      } else { throw invalid() }
-      if try valid(value, property: property) { result = value }
-    } catch { result = nil }
-    guard let result else { throw invalid() }
-    mutation.values[field] = result
-    context.recordFixEvidence(FixEvidence(entityType: mutation.entity.name, modelPath: field,
-      source: function == "now" ? .clock : .context, sourceLabel: "contextFix:" + function))
+    if let frame = context.contextFixFrame, frame.isActive(), owns(frame, mutation) {
+      if !frame.allowed { return }
+      if let property = frame.original.entity.property(named: field),
+        field == (property.modelName ?? property.name),
+        let declaration = frame.fields[field],
+        (mutation.kind == .create ? declaration.create : declaration.update) == function {
+        var result: TeaQLValue?
+        // Do not retain a provider error, raw input or underlying-error cause.
+        do {
+          let input = ContextFixInput(entity: mutation.entity.name, field: field, function: function,
+            arguments: arguments, operation: mutation.kind, now: now)
+          let value: TeaQLValue
+          func resolveValue() throws -> TeaQLValue {
+            if let resolver = context.contextFixResolver {
+              return try resolver.resolve(context: context, input: input)
+            }
+            if function == "now" {
+              let millis = now.timeIntervalSince1970 * 1_000
+              if !millis.isFinite || !(millis >= Double(Int64.min)) || !(millis < Double(Int64.max)) {
+                throw invalid()
+              }
+              return .timestamp(Int64(millis))
+            }
+            if function == "uniStr" {
+              return .string((arguments.first ?? "") + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
+            }
+            throw invalid()
+          }
+          value = try resolveValue()
+          if try valid(value, property: property) { result = value }
+        } catch { result = nil }
+        if let result {
+          mutation.values[field] = result
+          context.recordFixEvidence(FixEvidence(entityType: mutation.entity.name, modelPath: field,
+            source: function == "now" ? .clock : .context, sourceLabel: "contextFix:" + function))
+          return
+        }
+        throw invalid()
+      }
+      throw invalid()
+    }
+    throw invalid()
   }
 
   private static func owns(_ frame: ContextFixFrame, _ mutation: Mutation) -> Bool {

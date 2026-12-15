@@ -19,49 +19,49 @@ extension DynamicSearch {
     warn: ((DynamicSearchWarning) -> Void)? = nil
   ) throws -> DynamicSearchResult {
     func column(_ path: String) throws -> String {
-      guard !path.contains(".") else {
+      if path.contains(".") {
         throw DynamicSearchError.invalid("Related paths require a trusted relation binding")
       }
-      guard let key = models[base.entity.name]?.queryFields[path], !key.isEmpty else {
-        throw DynamicSearchError.invalid("Missing trusted field binding")
+      if let key = models[base.entity.name]?.queryFields[path], !key.isEmpty {
+        return key
       }
-      return key
+      throw DynamicSearchError.invalid("Missing trusted field binding")
     }
     func filter(_ item: DynamicSearchFilter) throws -> TeaQLExpression {
       let key = try column(item.fieldPath)
-      guard let kind = models[base.entity.name]?.model.fields[item.fieldPath] else {
-        throw DynamicSearchError.invalid("Missing trusted field type")
-      }
-      if item.operation == "$contains" {
-        guard case .string(let text) = item.value else {
+      if let kind = models[base.entity.name]?.model.fields[item.fieldPath] {
+        if item.operation == "$contains" {
+          if case .string(let text) = item.value {
+            return .contains(key, text)
+          }
           throw DynamicSearchError.invalid("Contains requires a string")
         }
-        return .contains(key, text)
-      }
-      if item.operation == "$in" || item.operation == "$notIn" {
-        guard case .array(let raw) = item.value else {
+        if item.operation == "$in" || item.operation == "$notIn" {
+          if case .array(let raw) = item.value {
+            let values = try raw.map { try generatedSearchValue($0, kind: kind) }
+            return item.operation == "$in" ? .inList(key, values) : .notInList(key, values)
+          }
           throw DynamicSearchError.invalid("Invalid value list")
         }
-        let values = try raw.map { try generatedSearchValue($0, kind: kind) }
-        return item.operation == "$in" ? .inList(key, values) : .notInList(key, values)
-      }
-      if item.value == .null {
+        if item.value == .null {
+          switch item.operation {
+          case "$eq": return .isNull(key)
+          case "$ne": return .isNotNull(key)
+          default: throw DynamicSearchError.invalid("Null supports only equality predicates")
+          }
+        }
+        let value = try generatedSearchValue(item.value, kind: kind)
         switch item.operation {
-        case "$eq": return .isNull(key)
-        case "$ne": return .isNotNull(key)
-        default: throw DynamicSearchError.invalid("Null supports only equality predicates")
+        case "$eq": return .equal(key, value)
+        case "$ne": return .notEqual(key, value)
+        case "$gt": return .greaterThan(key, value)
+        case "$gte": return .greaterThanOrEqual(key, value)
+        case "$lt": return .lessThan(key, value)
+        case "$lte": return .lessThanOrEqual(key, value)
+        default: throw DynamicSearchError.invalid("Unsupported operator")
         }
       }
-      let value = try generatedSearchValue(item.value, kind: kind)
-      switch item.operation {
-      case "$eq": return .equal(key, value)
-      case "$ne": return .notEqual(key, value)
-      case "$gt": return .greaterThan(key, value)
-      case "$gte": return .greaterThanOrEqual(key, value)
-      case "$lt": return .lessThan(key, value)
-      case "$lte": return .lessThanOrEqual(key, value)
-      default: throw DynamicSearchError.invalid("Unsupported operator")
-      }
+      throw DynamicSearchError.invalid("Missing trusted field type")
     }
     return try merge(base, source: source, models: models.mapValues(\.model),
       filterBinding: filter, orderBinding: { OrderBy(try column($0.fieldPath), $0.direction) }, warn: warn)
@@ -82,10 +82,10 @@ extension DynamicSearch {
       case .uint(let value): return .decimal(Decimal(value))
       case .double(let value): return .decimal(Decimal(value))
       case .string(let text):
-        guard let value = parseExactDecimal(text) else {
-          throw DynamicSearchError.invalid("Decimal is outside the exact native range")
+        if let value = parseExactDecimal(text) {
+          return .decimal(value)
         }
-        return .decimal(value)
+        throw DynamicSearchError.invalid("Decimal is outside the exact native range")
       default: break
       }
     case "date":

@@ -38,19 +38,21 @@ final class BoundedOTLPHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendab
   func send(_ request: URLRequest, timeout: TimeInterval) -> Result {
     let reply = Reply()
     let task = lock.withLock { () -> URLSessionDataTask? in
-      guard !closed else { return nil }
+      if closed { return nil }
       let task = session.dataTask(with: request)
       pending[task.taskIdentifier] = Exchange(reply)
       return task
     }
-    guard let task else { return .failed }
-    task.resume()
-    if reply.completed.wait(timeout: .now() + timeout) == .timedOut {
-      let exchange = lock.withLock { pending.removeValue(forKey: task.taskIdentifier) }
-      exchange?.reply.finish(.failed); task.cancel()
-      return .failed
+    if let task {
+      task.resume()
+      if reply.completed.wait(timeout: .now() + timeout) == .timedOut {
+        let exchange = lock.withLock { pending.removeValue(forKey: task.taskIdentifier) }
+        exchange?.reply.finish(.failed); task.cancel()
+        return .failed
+      }
+      return reply.value
     }
-    return reply.value
+    return .failed
   }
   func shutdown() {
     let replies = lock.withLock { () -> [Reply] in
@@ -63,36 +65,44 @@ final class BoundedOTLPHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendab
   }
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-      finish(dataTask, .failed); completionHandler(.cancel); return
+    if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+      let type = http.value(forHTTPHeaderField: "Content-Type")?.split(separator: ";").first?
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if !((type == nil || type == "application/x-protobuf")) ||
+        !(response.expectedContentLength <= Int64(OTLPAcknowledgement.maximumBytes)) {
+        finish(dataTask, .invalidResponse); completionHandler(.cancel); return
+      }
+      let exists = lock.withLock { () -> Bool in
+        if let exchange = pending[dataTask.taskIdentifier] {
+          exchange.accepted = true; exchange.hasContentType = type != nil; return true
+        }
+        return false
+      }
+      completionHandler(exists ? .allow : .cancel)
+      return
     }
-    let type = http.value(forHTTPHeaderField: "Content-Type")?.split(separator: ";").first?
-      .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard (type == nil || type == "application/x-protobuf"),
-      response.expectedContentLength <= Int64(OTLPAcknowledgement.maximumBytes) else {
-      finish(dataTask, .invalidResponse); completionHandler(.cancel); return
-    }
-    let exists = lock.withLock { () -> Bool in
-      guard let exchange = pending[dataTask.taskIdentifier] else { return false }
-      exchange.accepted = true; exchange.hasContentType = type != nil; return true
-    }
-    completionHandler(exists ? .allow : .cancel)
+    finish(dataTask, .failed); completionHandler(.cancel); return
   }
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     let rejected = lock.withLock { () -> Bool in
-      guard let exchange = pending[dataTask.taskIdentifier] else { return true }
-      guard data.count <= OTLPAcknowledgement.maximumBytes - exchange.body.count else { return true }
-      exchange.body.append(data); return false
+      if let exchange = pending[dataTask.taskIdentifier] {
+        if !(data.count <= OTLPAcknowledgement.maximumBytes - exchange.body.count) { return true }
+        exchange.body.append(data); return false
+      }
+      return true
     }
     if rejected { finish(dataTask, .invalidResponse); dataTask.cancel() }
   }
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
     let exchange = lock.withLock { pending.removeValue(forKey: task.taskIdentifier) }
-    guard let exchange else { return }
-    if error == nil && exchange.accepted && !exchange.hasContentType && !exchange.body.isEmpty {
-      exchange.reply.finish(.invalidResponse); return
+    if let exchange {
+      if error == nil && exchange.accepted && !exchange.hasContentType && !exchange.body.isEmpty {
+        exchange.reply.finish(.invalidResponse); return
+      }
+      exchange.reply.finish(error == nil && exchange.accepted ? .received(exchange.body) : .failed)
+      return
     }
-    exchange.reply.finish(error == nil && exchange.accepted ? .received(exchange.body) : .failed)
+    return
   }
   func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {

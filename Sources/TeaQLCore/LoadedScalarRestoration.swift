@@ -5,21 +5,29 @@ import Foundation
 /// unrelated key, and never turns a new entity or a deletion into a no-op.
 public enum LoadedScalarRestoration {
   public static func discardRestoredFields<Entity: TeaQLEntity>(of entity: Entity) {
-    guard let rooted = entity as? any TeaQLMutationRootedEntity,
-      let snapshot = rooted.teaqlLoadedSnapshot, snapshot.version == entity.version else { return }
-    rooted.teaqlEntityRoot.discardRestoredFields(rooted.teaqlEntityKey,
-      snapshot: snapshot, descriptor: Entity.descriptor)
+    if let rooted = entity as? any TeaQLMutationRootedEntity,
+      let snapshot = rooted.teaqlLoadedSnapshot,
+      snapshot.version == entity.version {
+      rooted.teaqlEntityRoot.discardRestoredFields(rooted.teaqlEntityKey,
+        snapshot: snapshot, descriptor: Entity.descriptor)
+      return
+    }
+    return
   }
 
   package static func same(_ value: TeaQLValue, _ original: TeaQLValue, property: PropertyDescriptor) -> Bool {
     if case .null = value, case .null = original { return property.nullable }
     switch property.type {
     case .timestamp:
-      guard let left = milliseconds(value), let right = milliseconds(original) else { return false }
-      return left == right
+      if let left = milliseconds(value), let right = milliseconds(original) {
+        return left == right
+      }
+      return false
     case .date:
-      guard let left = calendarDay(value), let right = calendarDay(original) else { return false }
-      return left == right
+      if let left = calendarDay(value), let right = calendarDay(original) {
+        return left == right
+      }
+      return false
     case .bool: if case .bool(let left) = value, case .bool(let right) = original { return left == right }
     case .int: if case .int(let left) = value, case .int(let right) = original { return left == right }
     case .uint: if case .uint(let left) = value, case .uint(let right) = original { return left == right }
@@ -57,12 +65,17 @@ public enum LoadedScalarRestoration {
     let formatter = ISO8601DateFormatter()
     switch value {
     case .calendarDate(let text):
-      guard text.utf8.count == 10, let date = formatter.date(from: text + "T00:00:00Z"),
-        formatter.string(from: date) == text + "T00:00:00Z" else { return nil }
-      return text
+      if text.utf8.count == 10,
+        let date = formatter.date(from: text + "T00:00:00Z"),
+        formatter.string(from: date) == text + "T00:00:00Z" {
+        return text
+      }
+      return nil
     case .date(let date):
-      guard date.timeIntervalSince1970.isFinite,
-        date.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400) == 0 else { return nil }
+      if !date.timeIntervalSince1970.isFinite ||
+        !(date.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400) == 0) {
+        return nil
+      }
       return String(formatter.string(from: date).prefix(10))
     default: return nil
     }

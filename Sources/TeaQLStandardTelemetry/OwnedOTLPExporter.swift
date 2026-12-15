@@ -49,7 +49,7 @@ final class ExportLosses: @unchecked Sendable {
     if first { RuntimeTelemetryStartup.notice("TeaQL telemetry: \(signal) response=\(reason); business outcome unchanged.") }
   }
   func record(signal: String, count: Int, reason: String = "export_failure") {
-    guard count > 0 else { return }
+    if !(count > 0) { return }
     let first = lock.withLock {
       let key = signal + ":" + reason, first = reasonCounts[key] == nil
       counts[signal, default: 0] += Int64(count)
@@ -88,31 +88,39 @@ final class OwnedOTLPExporter: SpanExporter, MetricExporter, LogRecordExporter, 
     transport = BoundedOTLPHTTP(configuration: session?.configuration ?? configuration)
   }
   private func send(_ data: Data?, signal: String, count: Int, submitted: Int, timeout: TimeInterval?) -> Bool {
-    guard count > 0 else { return true }
-    guard let data, let url = URL(string: endpoint + "/v1/" + signal) else {
+    if !(count > 0) { return true }
+    if let data, let url = URL(string: endpoint + "/v1/" + signal) {
+      let remaining = lifecycleLock.withLock { () -> Double in
+        if let deadline = lifecycleDeadline {
+          let duration = ContinuousClock.now.duration(to: deadline)
+          return Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        }
+        return 3
+      }
+      if !(remaining > 0) { losses.record(signal: signal, count: count); return false }
+      let deadline = min(3, remaining, max(0.001, timeout ?? 3))
+      var request = URLRequest(url: url)
+      request.httpMethod = "POST"; request.httpBody = data
+      request.setValue("application/x-protobuf", forHTTPHeaderField: "Content-Type")
+      request.timeoutInterval = deadline
+      switch transport.send(request, timeout: deadline) {
+      case .received(let body):
+        do {
+          let response = try OTLPAcknowledgement.decode(body, signal: signal, submitted: submitted)
+          func recordResponse() {
+            if response.rejected > 0 {
+              losses.response(signal: signal, reason: "partial_success", rejected: response.rejected)
+              return
+            }
+            if response.warning { losses.response(signal: signal, reason: "warning") }
+          }
+          recordResponse()
+          return true
+        } catch { losses.response(signal: signal, reason: "invalid_response") }
+      case .invalidResponse: losses.response(signal: signal, reason: "invalid_response")
+      case .failed: break
+      }
       losses.record(signal: signal, count: count); return false
-    }
-    let remaining = lifecycleLock.withLock { () -> Double in
-      guard let deadline = lifecycleDeadline else { return 3 }
-      let duration = ContinuousClock.now.duration(to: deadline)
-      return Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-    }
-    guard remaining > 0 else { losses.record(signal: signal, count: count); return false }
-    let deadline = min(3, remaining, max(0.001, timeout ?? 3))
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"; request.httpBody = data
-    request.setValue("application/x-protobuf", forHTTPHeaderField: "Content-Type")
-    request.timeoutInterval = deadline
-    switch transport.send(request, timeout: deadline) {
-    case .received(let body):
-      do {
-        let response = try OTLPAcknowledgement.decode(body, signal: signal, submitted: submitted)
-        if response.rejected > 0 { losses.response(signal: signal, reason: "partial_success", rejected: response.rejected) }
-        else if response.warning { losses.response(signal: signal, reason: "warning") }
-        return true
-      } catch { losses.response(signal: signal, reason: "invalid_response") }
-    case .invalidResponse: losses.response(signal: signal, reason: "invalid_response")
-    case .failed: break
     }
     losses.record(signal: signal, count: count); return false
   }

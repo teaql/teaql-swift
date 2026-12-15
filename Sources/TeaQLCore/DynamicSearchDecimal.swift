@@ -16,12 +16,19 @@ enum DynamicSearchDecimal {
         let start = cursor
         cursor += 1
         while cursor < input.count {
-          if input[cursor] == 92 { cursor += 2 }
-          else if input[cursor] == 34 { cursor += 1; break }
-          else { cursor += 1 }
+          if input[cursor] == 92 {
+            cursor += 2
+            continue
+          }
+          if input[cursor] == 34 {
+            cursor += 1; break
+          }
+          cursor += 1
         }
         quoted.append(contentsOf: input[start..<cursor])
-      } else if byte == 45 || (48...57).contains(byte) {
+        continue
+      }
+      if byte == 45 || (48...57).contains(byte) {
         let start = cursor
         cursor += 1
         while cursor < input.count && ((48...57).contains(input[cursor]) || [43, 45, 46, 69, 101].contains(input[cursor])) {
@@ -30,28 +37,30 @@ enum DynamicSearchDecimal {
         quoted.append(34)
         quoted.append(contentsOf: input[start..<cursor])
         quoted.append(34)
-      } else {
-        quoted.append(byte)
-        cursor += 1
+        continue
       }
+      quoted.append(byte)
+      cursor += 1
     }
     let decoded = try JSONDecoder().decode(TeaQLValue.self, from: Data(quoted))
-    guard case .object(let root) = decoded, case .object(let filter) = root["filter"] else { return [:] }
-    return filter
+    if case .object(let root) = decoded, case .object(let filter) = root["filter"] {
+      return filter
+    }
+    return [:]
   }
 
   static func exactValue(_ value: TeaQLValue, literal: TeaQLValue) throws -> TeaQLValue {
     switch value {
     case .int, .uint, .double, .decimal:
-      guard case .string(let text) = literal, let exact = parseExactDecimal(text) else {
-        throw DynamicSearchError.invalid("Decimal is outside the exact native range")
+      if case .string(let text) = literal, let exact = parseExactDecimal(text) {
+        return .decimal(exact)
       }
-      return .decimal(exact)
+      throw DynamicSearchError.invalid("Decimal is outside the exact native range")
     case .array(let values):
-      guard case .array(let literals) = literal, literals.count == values.count else {
-        throw DynamicSearchError.invalid("Invalid Decimal value list")
+      if case .array(let literals) = literal, literals.count == values.count {
+        return .array(try zip(values, literals).map { try exactValue($0, literal: $1) })
       }
-      return .array(try zip(values, literals).map { try exactValue($0, literal: $1) })
+      throw DynamicSearchError.invalid("Invalid Decimal value list")
     default: return value
     }
   }
