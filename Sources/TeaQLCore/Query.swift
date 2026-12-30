@@ -80,22 +80,24 @@ public struct RelationLoad: Sendable, Hashable, Codable {
 
 public struct RelationAggregateLoad: Sendable, Hashable, Codable {
   public private(set) var operation: QueryOperation? = nil
-  private enum CodingKeys: String, CodingKey { case relationName, foreignKey, alias, query, singleResult }
+  private enum CodingKeys: String, CodingKey { case relationName, foreignKey, alias, query, singleResult, isStatsFrom }
   public let relationName: String
   public let foreignKey: String
   public let alias: String
   public let query: RelationQueryPlan
   public let singleResult: Bool
+  public let isStatsFrom: Bool?
 
   public init(
     relationName: String, foreignKey: String, alias: String, query: SelectQuery,
-    singleResult: Bool = true, operation: QueryOperation? = nil
+    singleResult: Bool = true, operation: QueryOperation? = nil, isStatsFrom: Bool? = nil
   ) {
     self.relationName = relationName
     self.foreignKey = foreignKey
     self.alias = alias
     self.query = RelationQueryPlan(query)
     self.singleResult = singleResult
+    self.isStatsFrom = isStatsFrom
     self.operation = operation
   }
 }
@@ -213,6 +215,8 @@ public struct SelectQuery: Sendable, Hashable, Codable {
   }
   package var requestScope: QueryRequestScope? = nil
   public var pageCountOperation: QueryOperation? = nil
+  // Only a derived stats query may rank grouped rows within the parent partition.
+  package var statsFromPartition = false
   public var traceChain: [TraceNode] { requestScope?.recover() ?? [] }
   private enum CodingKeys: String, CodingKey {
     case entity, filter, orderBy, offset, limit, hardLimit, projection, groupBy, groupByAliases, aggregates,
@@ -288,7 +292,47 @@ public struct SelectQuery: Sendable, Hashable, Codable {
     return self
   }
 
+  /// Attach all child groups and measures to each matching parent.
+  @discardableResult
+  public mutating func statsFrom(
+    _ relationName: String, foreignKey: String, alias: String, query: SelectQuery,
+    singleResult: Bool = false, operation: QueryOperation = QueryOperation("aggregate", method: "statsFrom")
+  ) -> Bool {
+    relationAggregates.append(RelationAggregateLoad(
+      relationName: relationName, foreignKey: foreignKey, alias: alias, query: query,
+      singleResult: singleResult, operation: operation, isStatsFrom: true))
+    return true
+  }
+
+  private func validateStatistics() throws {
+    for load in relationAggregates where load.isStatsFrom == true {
+      let child = load.query
+      guard groupBy.isEmpty, aggregates.isEmpty, entity.idProperty != nil,
+            entity.property(named: load.alias) == nil, !load.alias.hasPrefix("_"),
+            !load.alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            !relations.contains(where: { $0.name == load.alias }),
+            relationAggregates.filter({ $0.alias == load.alias }).count == 1 else {
+        throw TeaQLError.unsupportedQueryCapability("statsFrom requires entities and a distinct result alias")
+      }
+      guard !load.singleResult || (child.groupBy.isEmpty && child.aggregates.count <= 1) else {
+        throw TeaQLError.unsupportedQueryCapability("Scalar statsFrom requires one ungrouped measure")
+      }
+      guard child.entity.property(named: load.foreignKey) != nil,
+            !child.groupBy.contains(load.foreignKey),
+            child.orderBy.allSatisfy({ child.groupBy.contains($0.field) }) else {
+        throw TeaQLError.unsupportedQueryCapability("statsFrom requires a parent key and orders on grouping fields")
+      }
+      let names = child.groupBy.map { child.groupByAliases?[$0] ?? $0 }
+        + (child.aggregates.isEmpty ? [load.alias] : child.aggregates.map(\.alias))
+      let keys = names.map { $0.lowercased() }
+      guard Set(keys).count == keys.count, !keys.contains(where: { $0.hasPrefix("__teaql_") }) else {
+        throw TeaQLError.unsupportedQueryCapability("Reserved or duplicate statsFrom result alias")
+      }
+    }
+  }
+
   public func validatedForExecution() throws -> Self {
+    try validateStatistics()
     _ = try QueryIntent(comment: comment, purpose: purpose)
     guard hardLimit > 0, hardLimit <= Self.defaultHardLimit else {
       throw TeaQLError.invalidHardLimit(hardLimit)

@@ -1434,17 +1434,48 @@ public struct UserContext: Sendable {
         child.aggregates = [QueryAggregate(.count, field: "*", alias: aggregate.alias)]
       }
       let valueAlias = child.aggregates.first?.alias ?? aggregate.alias
-      child.groupBy = [foreignKey.name]
-      child.groupByAliases = nil
+      let grouped = aggregate.isStatsFrom == true && !aggregate.singleResult
+      let owner = "__teaql_stats_owner"
+      if grouped {
+        // Preserve business keys. Only the internal owner key is removed on attachment.
+        for field in child.groupBy where !child.orderBy.contains(where: { $0.field == field }) {
+          child.orderBy.append(OrderBy(field, .ascending))
+        }
+        child.groupBy(foreignKey.name, as: owner)
+        if child.limit != nil || child.offset > 0 {
+          child.statsFromPartition = true
+          child.partitionBy = foreignKey.name
+          child.limit = child.limit ?? (Int.max - child.offset)
+        }
+        child.facets = []
+      } else {
+        child.groupBy = [foreignKey.name]
+        child.groupByAliases = nil
+        child.orderBy = []
+        child.offset = 0
+        child.limit = nil
+      }
       child.projection = []
-      child.orderBy = []
-      child.offset = 0
-      child.limit = nil
       child.relations = []
       child.relationAggregates = []
       let membership = TeaQLExpression.inList(foreignKey.name, parentIDs)
       child.filter = child.filter.map { .and([$0, membership]) } ?? membership
       let rows = try await execute(request.derive(child), inheritedIntent: childIntent).records
+      if grouped {
+        var buckets: [TeaQLValue: [TeaQLValue]] = [:]
+        for var row in rows {
+          guard let key = row.removeValue(forKey: owner) else {
+            throw TeaQLError.execution("Missing statsFrom owner")
+          }
+          row.removeValue(forKey: "__teaql_partition_rank")
+          buckets[normalizedRelationIdentity(key), default: []].append(.object(row))
+        }
+        for index in records.indices {
+          let key = normalizedRelationIdentity(records[index][parentID.name] ?? .null)
+          records[index][aggregate.alias] = .array(buckets[key] ?? [])
+        }
+        continue
+      }
       let pairs: [(TeaQLValue, TeaQLValue)] = rows.compactMap { row in
         guard let key = row[foreignKey.name], let value = row[valueAlias] else { return nil }
         return (normalizedRelationIdentity(key), value)
@@ -1619,7 +1650,8 @@ public struct UserContext: Sendable {
           nested.filter = nested.filter.map { .and([$0, restriction]) } ?? restriction
         }
         return RelationAggregateLoad(relationName: aggregate.relationName, foreignKey: aggregate.foreignKey,
-          alias: aggregate.alias, query: nested, singleResult: aggregate.singleResult, operation: aggregate.operation)
+          alias: aggregate.alias, query: nested, singleResult: aggregate.singleResult, operation: aggregate.operation,
+          isStatsFrom: aggregate.isStatsFrom)
       }
       child.tracePath = query.tracePath + [TraceNode(
         entity: child.entity.name, comment: "\(query.entity.name).\(facet.relationName)",

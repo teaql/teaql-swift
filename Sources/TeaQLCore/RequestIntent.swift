@@ -155,7 +155,8 @@ public struct QueryRequest: Sendable {
         }
         return RelationAggregateLoad(relationName: aggregate.relationName, foreignKey: aggregate.foreignKey,
           alias: aggregate.alias, query: try bind(child, nested, depth: depth + 1),
-          singleResult: aggregate.singleResult, operation: aggregate.operation)
+          singleResult: aggregate.singleResult, operation: aggregate.operation,
+          isStatsFrom: aggregate.isStatsFrom)
       }
       return result
     }

@@ -1,0 +1,207 @@
+{
+    "schema": "teaql.i18n/v1",
+    "defaultLocale": "en",
+    "locales": {
+        "de": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "ko": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "pt": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "zh-TW": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "fil": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "en": {
+            "vocabulary": {
+                "property.salesRegion.updateTime": "Update Time",
+                "property.retailStore.salesRegion": "Sales Region",
+                "property.salesLine.salesOrder": "Sales Order",
+                "property.productCategory.categoryCode": "Category Code",
+                "entity.salesLine": "Sales Line",
+                "property.salesLine.unitCostMinor": "Unit Cost Minor",
+                "property.returnCredit.refundStatus": "Refund Status",
+                "property.retailStore.id": "Id",
+                "entity.productCategory": "Product Category",
+                "property.salesOrder.createTime": "Create Time",
+                "entity.returnCredit": "Return Credit",
+                "property.returnCredit.id": "Id",
+                "property.retailGroup.createTime": "Create Time",
+                "property.retailStore.createTime": "Create Time",
+                "property.salesOrder.costMinor": "Cost Minor",
+                "property.productCategory.createTime": "Create Time",
+                "property.salesChannel.version": "Version",
+                "property.memberAccount.memberCode": "Member Code",
+                "property.salesLine.lineAmountMinor": "Line Amount Minor",
+                "property.productCategory.id": "Id",
+                "property.orderStatus.name": "Name",
+                "property.returnCredit.recoveredCostMinor": "Recovered Cost Minor",
+                "property.salesOrder.retailStore": "Retail Store",
+                "property.salesLine.unitPriceMinor": "Unit Price Minor",
+                "property.salesRegion.regionCode": "Region Code",
+                "property.stockItem.createTime": "Create Time",
+                "property.salesRegion.retailGroup": "Retail Group",
+                "property.stockItem.skuCode": "Sku Code",
+                "property.salesOrder.businessDate": "Business Date",
+                "property.salesChannel.name": "Name",
+                "entity.memberAccount": "Member Account",
+                "property.salesLine.updateTime": "Update Time",
+                "property.returnCredit.creditDate": "Credit Date",
+                "entity.retailGroup": "Retail Group",
+                "property.salesLine.createTime": "Create Time",
+                "property.orderStatus.retailGroup": "Retail Group",
+                "property.salesLine.discountMinor": "Discount Minor",
+                "property.salesOrder.currencyCode": "Currency Code",
+                "property.returnCredit.updateTime": "Update Time",
+                "property.salesOrder.memberAccount": "Member Account",
+                "property.orderStatus.color": "Color",
+                "property.refundStatus.version": "Version",
+                "property.returnCredit.version": "Version",
+                "property.stockItem.name": "Name",
+                "property.memberAccount.version": "Version",
+                "property.refundStatus.color": "Color",
+                "property.returnCredit.returnedUnits": "Returned Units",
+                "property.refundStatus.retailGroup": "Retail Group",
+                "property.returnCredit.creditNumber": "Credit Number",
+                "property.returnCredit.createTime": "Create Time",
+                "entity.orderStatus": "Order Status",
+                "property.salesOrder.id": "Id",
+                "property.salesLine.stockItem": "Stock Item",
+                "property.refundStatus.id": "Id",
+                "property.returnCredit.salesLine": "Sales Line",
+                "property.returnCredit.refundMinor": "Refund Minor",
+                "property.retailGroup.name": "Name",
+                "property.salesRegion.createTime": "Create Time",
+                "property.salesOrder.version": "Version",
+                "property.retailStore.updateTime": "Update Time",
+                "property.stockItem.version": "Version",
+                "entity.stockItem": "Stock Item",
+                "property.salesChannel.id": "Id",
+                "property.salesOrder.orderNumber": "Order Number",
+                "entity.salesOrder": "Sales Order",
+                "property.salesRegion.name": "Name",
+                "property.memberAccount.id": "Id",
+                "property.salesOrder.updateTime": "Update Time",
+                "property.memberAccount.updateTime": "Update Time",
+                "property.retailGroup.updateTime": "Update Time",
+                "property.salesRegion.version": "Version",
+                "property.refundStatus.displayOrder": "Display Order",
+                "property.stockItem.updateTime": "Update Time",
+                "entity.retailStore": "Retail Store",
+                "property.productCategory.updateTime": "Update Time",
+                "property.salesChannel.progress": "Progress",
+                "property.refundStatus.progress": "Progress",
+                "property.retailStore.floorSqm": "Floor Sqm",
+                "property.productCategory.version": "Version",
+                "property.refundStatus.name": "Name",
+                "property.salesChannel.displayOrder": "Display Order",
+                "property.stockItem.productCategory": "Product Category",
+                "property.orderStatus.version": "Version",
+                "property.memberAccount.retailGroup": "Retail Group",
+                "entity.salesRegion": "Sales Region",
+                "property.retailGroup.id": "Id",
+                "property.productCategory.retailGroup": "Retail Group",
+                "property.orderStatus.code": "Code",
+                "property.memberAccount.createTime": "Create Time",
+                "property.retailGroup.version": "Version",
+                "property.retailStore.name": "Name",
+                "property.orderStatus.displayOrder": "Display Order",
+                "entity.salesChannel": "Sales Channel",
+                "property.salesRegion.id": "Id",
+                "property.salesOrder.totalMinor": "Total Minor",
+                "property.productCategory.name": "Name",
+                "property.salesLine.version": "Version",
+                "property.retailStore.storeCode": "Store Code",
+                "property.refundStatus.code": "Code",
+                "property.orderStatus.id": "Id",
+                "property.salesChannel.code": "Code",
+                "property.salesLine.quantity": "Quantity",
+                "property.orderStatus.progress": "Progress",
+                "property.salesLine.id": "Id",
+                "property.stockItem.id": "Id",
+                "entity.refundStatus": "Refund Status",
+                "property.salesOrder.salesChannel": "Sales Channel",
+                "property.salesChannel.retailGroup": "Retail Group",
+                "property.retailStore.version": "Version",
+                "property.salesChannel.color": "Color",
+                "property.salesOrder.orderStatus": "Order Status"
+            },
+            "messages": {
+            }
+        },
+        "fr": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "zh-CN": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "es": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "ar": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "vi": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "th": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "uk": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "ja": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        },
+        "id": {
+            "vocabulary": {
+            },
+            "messages": {
+            }
+        }
+    }
+}
