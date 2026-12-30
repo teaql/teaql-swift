@@ -377,6 +377,7 @@ Request JSON is not allowed to replace those trusted capabilities.
 - [Runtime guide: modules, SPI and advanced verification](RUNTIME_GUIDE.md)
 - [School bootstrap example](Examples/SchoolManagement/README.md)
 - [Generated scalar fixture and exact SQLite Decimal](Examples/ScalarTypeProbe/README.md)
+- [Case 008 · Four sales breakdowns per store with one typed query](Examples/RetailStatsFrom/README.md)
 - [Order Management example](Examples/OrderManagement/README.md)
 - [Trace Chain example](Examples/TraceChain/README.md)
 - [Binary object storage and temporary S3 URLs](Examples/ObjectStorage/README.md)

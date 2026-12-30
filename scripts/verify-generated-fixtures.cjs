@@ -3,7 +3,8 @@
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), assert = require('node:assert/strict');
 const repo = path.resolve(__dirname, '..'), sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const {generatedLibraryFile} = require('./example-library-package.cjs');
-const roots = ['Examples/Conformance/swift-lib-core', 'Examples/SchoolManagement/swift-lib-core', 'Examples/FacetTrace/swift-lib-core',
+const roots = ['Examples/RetailStatsFrom/swift-lib-core',
+  'Examples/Conformance/swift-lib-core', 'Examples/SchoolManagement/swift-lib-core', 'Examples/FacetTrace/swift-lib-core',
   'Examples/TraceChain/swift-lib-core', 'Examples/TraceChain/standard-order/swift-lib-core', 'Examples/OrderManagement/swift-lib-core',
   'Examples/QueryGrouping/swift-lib-core'];
 let files = 0;

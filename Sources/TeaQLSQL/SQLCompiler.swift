@@ -64,14 +64,16 @@ public struct SQLiteCompiler: Sendable {
       }.joined(separator: ", "))
     }
     if let partitionBy = query.partitionBy, let limit = query.limit {
-      guard query.aggregates.isEmpty, query.groupBy.isEmpty else {
+      guard query.statsFromPartition || (query.aggregates.isEmpty && query.groupBy.isEmpty) else {
         throw TeaQLError.unsupportedQueryCapability(
           "Per-parent relation limits cannot be combined with aggregate/group queries")
       }
       let partitionColumn = quote(try requireProperty(partitionBy, in: query.entity).column)
       var orders = query.orderBy
       let idName = query.entity.idProperty?.name ?? "id"
-      if !orders.contains(where: { $0.field == idName }) {
+      if query.statsFromPartition {
+        if orders.isEmpty { orders.append(OrderBy(partitionBy, .ascending)) }
+      } else if !orders.contains(where: { $0.field == idName }) {
         orders.append(OrderBy(idName, .descending))
       }
       let windowOrder = try orders.map { item in
@@ -82,9 +84,10 @@ public struct SQLiteCompiler: Sendable {
         of: "SELECT \(columns)",
         with: "SELECT \(columns), ROW_NUMBER() OVER (PARTITION BY \(partitionColumn) ORDER BY \(windowOrder)) AS \(quote("__teaql_partition_rank"))",
         options: [.anchored])
-      sql = "SELECT \(columns) FROM (\(ranked)) AS \(quote("__teaql_partitioned")) WHERE \(quote("__teaql_partition_rank")) > ? AND \(quote("__teaql_partition_rank")) <= ? ORDER BY \(quote("__teaql_partition_rank"))"
+      let output = query.statsFromPartition ? "*" : columns
+      sql = "SELECT \(output) FROM (\(ranked)) AS \(quote("__teaql_partitioned")) WHERE \(quote("__teaql_partition_rank")) > ? AND \(quote("__teaql_partition_rank")) <= ? ORDER BY \(quote("__teaql_partition_rank"))"
       parameters.append(.int(Int64(query.offset)))
-      parameters.append(.int(Int64(query.offset + limit)))
+      parameters.append(.int(Int64(query.offset + min(limit, Int.max - query.offset))))
       return CompiledSQL(sql: sql, parameters: parameters.values, parameterLogPolicies: parameters.policies, generatedSQL: true)
         .retainingIntentOperands(parameters.intentOperands)
     }

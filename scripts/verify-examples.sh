@@ -8,7 +8,7 @@ if [[ "$#" -gt 1 || ( "$mode" != "" && "$mode" != "--after-freight-quotes" && "$
 fi
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-expected=(Conformance ContextDerived ExpressionProfiles FacetTrace FixEAlignment NaturalMessages ObjectReferencePeer ObjectStorage OrderItemEdit OrderManagement QueryGrouping ScalarTypeProbe SchoolManagement SupplierOnboardingI18n TraceChain)
+expected=(Conformance ContextDerived ExpressionProfiles FacetTrace FixEAlignment NaturalMessages ObjectReferencePeer ObjectStorage OrderItemEdit OrderManagement QueryGrouping RetailStatsFrom ScalarTypeProbe SchoolManagement SupplierOnboardingI18n TraceChain)
 mapfile -t actual < <(find "$repo/Examples" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
 if [[ "${actual[*]}" != "${expected[*]}" ]]; then
   echo "example inventory changed; update scripts/verify-examples.sh: ${actual[*]}" >&2
@@ -53,6 +53,7 @@ fi
 if [[ "$mode" != "--after-trace-chain" ]]; then
 TEAQL_SWIFT_GROUPING_EVIDENCE_DIR="$inventory_evidence/query-grouping" \
   TEAQL_SWIFT_SCRATCH_PATH="$scratch" bash "$repo/Examples/QueryGrouping/verify.sh"
+  TEAQL_SWIFT_SCRATCH_PATH="$scratch" bash "$repo/Examples/RetailStatsFrom/verify.sh"
 trace_args=()
 if [[ -n "${TEAQL_SWIFT_TRACE_DATABASE:-}" ]]; then trace_args+=("$TEAQL_SWIFT_TRACE_DATABASE"); fi
 TEAQL_SWIFT_SCRATCH_PATH="$scratch" bash "$repo/Examples/TraceChain/verify.sh" "${trace_args[@]}"
